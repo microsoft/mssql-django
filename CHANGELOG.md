@@ -25,6 +25,8 @@ All notable user-facing changes to mssql-django are documented in this file.
   children, when widening a referenced primary key or changing the type of a
   unique `to_field` target, which now also widens its referencing columns
   ([#627]).
+- Allowed mssql-python connections to start without the unixODBC driver
+  manager when pyodbc is not selected ([#620]).
 
 ## [2.0.0] - 2026-09-18
 
