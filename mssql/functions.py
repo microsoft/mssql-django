@@ -432,9 +432,10 @@ def _json_object_value(expression):
     ExpressionWrapper) are first turned into a CASE expression, since SQL Server
     can't use a predicate as a value.
     """
-    predicate = _json_object_predicate(expression)
-    if predicate is not None:
-        expression = Case(When(predicate, then=True), default=False, output_field=BooleanField())
+    if _json_object_predicate(expression) is not None:
+        # Use the original expression in WHEN, not the unwrapped predicate, so wrappers
+        # that change it (e.g. NegatedExpression for ~Q(...)) are kept.
+        expression = Case(When(expression, then=True), default=False, output_field=BooleanField())
         return Cast(expression, BooleanField())
     try:
         output_field = expression.output_field

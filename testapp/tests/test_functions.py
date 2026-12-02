@@ -100,6 +100,14 @@ class JSONObjectTests(TestCase):
         self.assertIs(result['matches'], True)
         self.assertIs(result['differs'], False)
 
+    def test_negated_predicate_stays_negated(self):
+        result = self._annotated(JSONObject(
+            negated=~Q(int_value=21),
+            negated_wrapped=~ExpressionWrapper(Q(int_value=21), output_field=BooleanField()),
+        ))
+        self.assertIs(result['negated'], False)
+        self.assertIs(result['negated_wrapped'], False)
+
     def test_nested(self):
         self.assertEqual(
             self._annotated(JSONObject(
