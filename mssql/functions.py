@@ -7,9 +7,10 @@ import itertools
 from django import VERSION
 from django.conf import settings
 from django.core import validators
+from django.core.exceptions import FieldError
 from django.db import NotSupportedError, connections, transaction
 from django.db.models import BooleanField, CheckConstraint, Q, Value
-from django.db.models.expressions import Case, Exists, OrderBy, Subquery, When, Window
+from django.db.models.expressions import Case, Exists, ExpressionWrapper, OrderBy, Subquery, When, Window
 from django.db.models.fields import BinaryField, Field
 from django.db.models.functions import Cast, NthValue, MD5, SHA1, SHA224, SHA256, SHA384, SHA512
 from django.db.models.functions.datetime import Now
@@ -411,6 +412,15 @@ class _JSONObjectArgJoiner:
         return ', '.join('%s: %s' % (key, value) for key, value in pairs)
 
 
+def _json_object_predicate(expression):
+    """Return the predicate inside ``expression`` (unwrapping ExpressionWrapper), or None."""
+    while isinstance(expression, ExpressionWrapper):
+        expression = expression.expression
+    if isinstance(expression, (Lookup, WhereNode, Exists)):
+        return expression
+    return None
+
+
 def _json_object_value(expression):
     """
     Keep boolean JSONObject values typed as bit so JSON_OBJECT() emits true/false.
@@ -418,15 +428,21 @@ def _json_object_value(expression):
     Boolean parameters reach SQL Server as integers and CASE WHEN ... THEN 1 yields an
     int, both of which JSON_OBJECT() renders as numbers. JSON_OBJECT() follows the
     FOR JSON type rules, where bit maps to a JSON boolean, so cast boolean-valued
-    operands to bit. Conditions (lookups, Q objects, EXISTS) are first turned into a
-    CASE expression, since SQL Server can't use a predicate as a value.
+    operands to bit. Predicates (lookups, Q objects, EXISTS, also inside an
+    ExpressionWrapper) are first turned into a CASE expression, since SQL Server
+    can't use a predicate as a value.
     """
-    output_field = getattr(expression, '_output_field_or_none', None)
-    if not isinstance(output_field, BooleanField):
+    predicate = _json_object_predicate(expression)
+    if predicate is not None:
+        expression = Case(When(predicate, then=True), default=False, output_field=BooleanField())
+        return Cast(expression, BooleanField())
+    try:
+        output_field = expression.output_field
+    except FieldError:
         return expression
-    if isinstance(expression, (Lookup, WhereNode, Exists)):
-        expression = Case(When(expression, then=True), default=False, output_field=BooleanField())
-    return Cast(expression, BooleanField())
+    if isinstance(output_field, BooleanField):
+        return Cast(expression, BooleanField())
+    return expression
 
 
 def sqlserver_json_object(self, compiler, connection, **extra_context):

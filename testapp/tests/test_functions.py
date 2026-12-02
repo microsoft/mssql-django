@@ -4,7 +4,7 @@
 import hashlib
 
 from django.db import NotSupportedError, connection
-from django.db.models import Q, F, Value
+from django.db.models import BooleanField, ExpressionWrapper, Q, F, Value
 from django.db.models.functions import SHA256, SHA512, JSONObject, Lower
 from django.test import TestCase
 
@@ -89,6 +89,14 @@ class JSONObjectTests(TestCase):
         ))
         self.assertIs(result['yes'], True)
         self.assertIs(result['no'], False)
+        self.assertIs(result['matches'], True)
+        self.assertIs(result['differs'], False)
+
+    def test_wrapped_predicate_stays_boolean(self):
+        result = self._annotated(JSONObject(
+            matches=ExpressionWrapper(Q(int_value=21), output_field=BooleanField()),
+            differs=ExpressionWrapper(Q(int_value=1), output_field=BooleanField()),
+        ))
         self.assertIs(result['matches'], True)
         self.assertIs(result['differs'], False)
 
