@@ -7,9 +7,10 @@ import itertools
 from django import VERSION
 from django.conf import settings
 from django.core import validators
+from django.core.exceptions import FieldError
 from django.db import NotSupportedError, connections, transaction
 from django.db.models import BooleanField, CheckConstraint, Q, Value
-from django.db.models.expressions import Case, Exists, OrderBy, Subquery, When, Window
+from django.db.models.expressions import Case, Exists, ExpressionWrapper, OrderBy, Subquery, When, Window
 from django.db.models.fields import BinaryField, Field
 from django.db.models.functions import Cast, NthValue, MD5, SHA1, SHA224, SHA256, SHA384, SHA512
 from django.db.models.functions.datetime import Now
@@ -18,6 +19,7 @@ from django.db.models.functions.text import Replace
 from django.db.models.lookups import Exact, In, Lookup
 from django.db.models.query import QuerySet
 from django.db.models.sql.query import Query
+from django.db.models.sql.where import WhereNode
 if VERSION >= (5, 2):
     from django.db.models.expressions import ColPairs
 else:
@@ -42,6 +44,7 @@ if VERSION >= (3, 1):
         compile_json_path = None
 
 if VERSION >= (3, 2):
+    from django.db.models.functions import JSONObject
     from django.db.models.functions.math import Random
 
 DJANGO3 = VERSION[0] >= 3
@@ -399,6 +402,76 @@ def sqlserver_json_array(self, compiler, connection, **extra_context):
 # Register for Django 5.2+ so that JSONArray uses this implementation on SQL Server
 if VERSION >= (5, 2):
     JSONArray.as_microsoft = sqlserver_json_array
+
+
+class _JSONObjectArgJoiner:
+    """Join JSONObject's flat (key, value, key, value, ...) arguments as key: value pairs."""
+
+    def join(self, args):
+        pairs = zip(args[::2], args[1::2])
+        return ', '.join('%s: %s' % (key, value) for key, value in pairs)
+
+
+def _json_object_predicate(expression):
+    """Return the predicate inside ``expression`` (unwrapping ExpressionWrapper), or None."""
+    while isinstance(expression, ExpressionWrapper):
+        expression = expression.expression
+    if isinstance(expression, (Lookup, WhereNode, Exists)):
+        return expression
+    return None
+
+
+def _json_object_value(expression):
+    """
+    Keep boolean JSONObject values typed as bit so JSON_OBJECT() emits true/false.
+
+    Boolean parameters reach SQL Server as integers and CASE WHEN ... THEN 1 yields an
+    int, both of which JSON_OBJECT() renders as numbers. JSON_OBJECT() follows the
+    FOR JSON type rules, where bit maps to a JSON boolean, so cast boolean-valued
+    operands to bit. Predicates (lookups, Q objects, EXISTS, also inside an
+    ExpressionWrapper) are first turned into a CASE expression, since SQL Server
+    can't use a predicate as a value.
+    """
+    if _json_object_predicate(expression) is not None:
+        # Use the original expression in WHEN, not the unwrapped predicate, so wrappers
+        # that change it (e.g. NegatedExpression for ~Q(...)) are kept.
+        expression = Case(When(expression, then=True), default=False, output_field=BooleanField())
+        return Cast(expression, BooleanField())
+    try:
+        output_field = expression.output_field
+    except FieldError:
+        return expression
+    if isinstance(output_field, BooleanField):
+        return Cast(expression, BooleanField())
+    return expression
+
+
+def sqlserver_json_object(self, compiler, connection, **extra_context):
+    """
+    SQL Server implementation of JSONObject.
+
+    SQL Server 2022 added JSON_OBJECT(), which takes key: value pairs rather than the
+    SQL standard KEY ... VALUE syntax Django emits by default. Its default
+    NULL ON NULL behaviour keeps keys whose value is NULL, matching Django.
+    JSONObject.as_sql() still checks has_json_object_function, so older versions
+    raise NotSupportedError.
+    """
+    clone = self.copy()
+    expressions = clone.get_source_expressions()
+    clone.set_source_expressions([
+        _json_object_value(expression) if index % 2 else expression
+        for index, expression in enumerate(expressions)
+    ])
+    return clone.as_sql(
+        compiler,
+        connection,
+        arg_joiner=_JSONObjectArgJoiner(),
+        **extra_context,
+    )
+
+
+if VERSION >= (3, 2):
+    JSONObject.as_microsoft = sqlserver_json_object
 
 def json_KeyTransformExact_process_rhs(self, compiler, connection):
     rhs, rhs_params = key_transform_exact_process_rhs(self, compiler, connection)
