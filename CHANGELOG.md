@@ -8,7 +8,9 @@ All notable user-facing changes to mssql-django are documented in this file.
 
 - Added support for Django's `JSONObject()` database function on SQL Server 2022
   and newer and Azure SQL, compiled to `JSON_OBJECT()`; older versions raise
-  `NotSupportedError` as before ([#408]).
+  `NotSupportedError` as before ([#408]). Boolean values are emitted as JSON
+  `true`/`false`. A `JSONField` value that holds an object or array is emitted as a
+  JSON-encoded string rather than a nested object or array.
 
 ### Fixed
 

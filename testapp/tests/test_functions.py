@@ -4,7 +4,7 @@
 import hashlib
 
 from django.db import NotSupportedError, connection
-from django.db.models import F, Value
+from django.db.models import Q, F, Value
 from django.db.models.functions import SHA256, SHA512, JSONObject, Lower
 from django.test import TestCase
 
@@ -79,6 +79,18 @@ class JSONObjectTests(TestCase):
             )),
             {'name': 'Ivan', 'lowered': 'ivan', 'doubled': 42, 'ratio': 1.5, 'missing': None},
         )
+
+    def test_boolean_values_stay_booleans(self):
+        result = self._annotated(JSONObject(
+            yes=Value(True),
+            no=Value(False),
+            matches=Q(int_value=21),
+            differs=Q(int_value=1),
+        ))
+        self.assertIs(result['yes'], True)
+        self.assertIs(result['no'], False)
+        self.assertIs(result['matches'], True)
+        self.assertIs(result['differs'], False)
 
     def test_nested(self):
         self.assertEqual(

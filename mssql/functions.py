@@ -18,6 +18,7 @@ from django.db.models.functions.text import Replace
 from django.db.models.lookups import Exact, In, Lookup
 from django.db.models.query import QuerySet
 from django.db.models.sql.query import Query
+from django.db.models.sql.where import WhereNode
 if VERSION >= (5, 2):
     from django.db.models.expressions import ColPairs
 else:
@@ -410,6 +411,24 @@ class _JSONObjectArgJoiner:
         return ', '.join('%s: %s' % (key, value) for key, value in pairs)
 
 
+def _json_object_value(expression):
+    """
+    Keep boolean JSONObject values typed as bit so JSON_OBJECT() emits true/false.
+
+    Boolean parameters reach SQL Server as integers and CASE WHEN ... THEN 1 yields an
+    int, both of which JSON_OBJECT() renders as numbers. JSON_OBJECT() follows the
+    FOR JSON type rules, where bit maps to a JSON boolean, so cast boolean-valued
+    operands to bit. Conditions (lookups, Q objects, EXISTS) are first turned into a
+    CASE expression, since SQL Server can't use a predicate as a value.
+    """
+    output_field = getattr(expression, '_output_field_or_none', None)
+    if not isinstance(output_field, BooleanField):
+        return expression
+    if isinstance(expression, (Lookup, WhereNode, Exists)):
+        expression = Case(When(expression, then=True), default=False, output_field=BooleanField())
+    return Cast(expression, BooleanField())
+
+
 def sqlserver_json_object(self, compiler, connection, **extra_context):
     """
     SQL Server implementation of JSONObject.
@@ -420,7 +439,13 @@ def sqlserver_json_object(self, compiler, connection, **extra_context):
     JSONObject.as_sql() still checks has_json_object_function, so older versions
     raise NotSupportedError.
     """
-    return self.as_sql(
+    clone = self.copy()
+    expressions = clone.get_source_expressions()
+    clone.set_source_expressions([
+        _json_object_value(expression) if index % 2 else expression
+        for index, expression in enumerate(expressions)
+    ])
+    return clone.as_sql(
         compiler,
         connection,
         arg_joiner=_JSONObjectArgJoiner(),
