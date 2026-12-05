@@ -1,6 +1,6 @@
 # Django Backend for Microsoft SQL
 
-mssql-django is the official Microsoft‑supported Django database backend for SQL Server, Azure SQL and SQL Database in Microsoft Fabric. 
+mssql-django is the official Microsoft-supported Django database backend for SQL Server, Azure SQL and SQL Database in Microsoft Fabric. 
 
 It provides a reliable, enterprise‑grade database connectivity option for the Django web framework, enabling Python developers to build and run production‑ready applications on Microsoft’s data platform.
 
@@ -39,7 +39,7 @@ DATABASES = {
         'PASSWORD': 'password',
         'HOST': 'myserver.database.windows.net',
         'PORT': '',
-    },
+    }
 }
 
 # Set this to False to turn off connection pooling for both database drivers.
@@ -62,7 +62,7 @@ DATABASE_CONNECTION_POOLING = False
 | `AUTOCOMMIT` | Boolean | Set to `False` to disable Django's transaction management |
 | `Trusted_Connection` | String | Default `"yes"`. Set to `"no"` if required. |
 
-### TEST Settings
+### Test Settings
 
 | Setting | Type | Description |
 |---|---|---|
@@ -99,8 +99,9 @@ alias's `extra_params`:
 ```python
 'OPTIONS': {
     'driver': 'ODBC Driver 18 for SQL Server',
-    'extra_params': 'Authentication=ActiveDirectoryServicePrincipal;MARS_Connection=no',
-},
+        'extra_params': 'Authentication=ActiveDirectoryServicePrincipal;MARS_Connection=no',
+    },
+}
 ```
 
 Keep your existing `HOST`, `NAME`, `USER` (client ID), and `PASSWORD` (client
