@@ -359,7 +359,8 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                                           "INNER JOIN sys.schemas s ON" \
                                           " t.schema_id = s.schema_id " \
                                           "WHERE" \
-                                          " t.name = %(table)s AND" \
+                                          " (t.name = %(table)s OR" \
+                                          "  t.object_id = OBJECT_ID(%(quoted_table)s, 'U')) AND" \
                                           " c.name = %(column)s"
     sql_alter_column_default = "ADD DEFAULT %(default)s FOR %(column)s"
     sql_alter_column_no_default = "DROP CONSTRAINT %(column)s"
@@ -447,6 +448,9 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             result = self.execute(
                 self._sql_select_default_constraint_name % {
                     "table": self.quote_value(model._meta.db_table),
+                    "quoted_table": self.quote_value(
+                        self.quote_name(model._meta.db_table)
+                    ),
                     "column": self.quote_value(new_field.column),
                 },
                 has_result=True
@@ -488,6 +492,9 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             result = self.execute(
                 self._sql_select_default_constraint_name % {
                     "table": self.quote_value(model._meta.db_table),
+                    "quoted_table": self.quote_value(
+                        self.quote_name(model._meta.db_table)
+                    ),
                     "column": self.quote_value(new_field.column),
                 },
                 has_result=True
