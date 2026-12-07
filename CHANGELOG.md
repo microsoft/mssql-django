@@ -11,6 +11,8 @@ All notable user-facing changes to mssql-django are documented in this file.
   across `RenameField`-plus-`AlterField` migrations (split or combined),
   reused/multiple renames, optimizer-folded `CreateModel`, and
   `AutoField`/`BigAutoField` column-rename restoration ([#584]).
+- Fixed `Replace()` failing on databases whose name or default collation is
+  longer than 30 characters ([#423]).
 
 ## [2.0.0] - 2026-09-18
 
@@ -128,6 +130,7 @@ All notable user-facing changes to mssql-django are documented in this file.
 [1.7.2]: https://github.com/microsoft/mssql-django/releases/tag/1.7.2
 [1.7.1]: https://github.com/microsoft/mssql-django/releases/tag/1.7.1
 [1.7.0]: https://github.com/microsoft/mssql-django/releases/tag/1.7
+[#423]: https://github.com/microsoft/mssql-django/issues/423
 [#462]: https://github.com/microsoft/mssql-django/pull/462
 [#465]: https://github.com/microsoft/mssql-django/pull/465
 [#484]: https://github.com/microsoft/mssql-django/pull/484
