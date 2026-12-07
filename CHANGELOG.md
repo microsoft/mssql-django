@@ -11,6 +11,9 @@ All notable user-facing changes to mssql-django are documented in this file.
   across `RenameField`-plus-`AlterField` migrations (split or combined),
   reused/multiple renames, optimizer-folded `CreateModel`, and
   `AutoField`/`BigAutoField` column-rename restoration ([#584]).
+- Fixed raw queries that start with a CTE, contain `GROUP BY` and take parameters
+  failing with "Incorrect syntax near the keyword 'with'"
+  ([#412](https://github.com/microsoft/mssql-django/issues/412)).
 
 ## [2.0.0] - 2026-09-18
 
