@@ -11,6 +11,8 @@ All notable user-facing changes to mssql-django are documented in this file.
   across `RenameField`-plus-`AlterField` migrations (split or combined),
   reused/multiple renames, optimizer-folded `CreateModel`, and
   `AutoField`/`BigAutoField` column-rename restoration ([#584]).
+- Preserved `Meta.indexes` on related tables when widening a referenced
+  primary key (e.g. `AutoField` to `BigAutoField`) ([#637]).
 
 ## [2.0.0] - 2026-09-18
 
@@ -169,3 +171,4 @@ All notable user-facing changes to mssql-django are documented in this file.
 [#605]: https://github.com/microsoft/mssql-django/pull/605
 [#609]: https://github.com/microsoft/mssql-django/pull/609
 [#613]: https://github.com/microsoft/mssql-django/pull/613
+[#637]: https://github.com/microsoft/mssql-django/pull/637

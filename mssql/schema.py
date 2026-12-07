@@ -1462,6 +1462,12 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                     self.execute(
                         self._create_index_sql(new_rel.related_model, [field])
                     )
+            # Restore related_model Meta.indexes dropped above. Only names that
+            # were actually dropped: one still pending in deferred_sql (e.g. from
+            # CreateModel in the same migration) would otherwise be created twice.
+            for index in new_rel.related_model._meta.indexes:
+                if index.name in index_names:
+                    self.execute(index.create_sql(new_rel.related_model, self))
             # Restore unique_together clauses
             for field_names in new_rel.related_model._meta.unique_together:
                 columns = [new_rel.related_model._meta.get_field(field).column for field in field_names]
