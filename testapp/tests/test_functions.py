@@ -2,6 +2,7 @@
 # Licensed under the BSD license.
 
 import hashlib
+import uuid
 
 from django.db import connection
 from django.db.models import Value
@@ -56,28 +57,34 @@ class ReplaceCollationLookupTests(SimpleTestCase):
 
     databases = {'default'}
 
-    def _replace_in_new_database(self, db_name, collation=None):
+    def _replace_in_new_database(self, prefix, collation=None):
+        if connection.to_azure_sql_db:
+            self.skipTest('Azure SQL Database does not support USE to switch databases.')
+        # A unique name, so the test never touches a database it did not create.
+        db_name = '%s_%s' % (prefix, uuid.uuid4().hex[:8])
         original_db = connection.ops.quote_name(connection.settings_dict['NAME'])
         new_db = connection.ops.quote_name(db_name)
         expression = Replace(Value('some value'), Value('value'), Value('data'))
         with connection.cursor() as cursor:
-            cursor.execute('DROP DATABASE IF EXISTS %s' % new_db)
             cursor.execute('CREATE DATABASE %s%s' % (new_db, ' COLLATE %s' % collation if collation else ''))
             try:
                 cursor.execute('USE %s' % new_db)
-                sql, params = Query(Author).get_compiler(connection=connection).compile(expression)
-                cursor.execute('SELECT %s' % sql, params)
-                return cursor.fetchone()[0]
+                try:
+                    sql, params = Query(Author).get_compiler(connection=connection).compile(expression)
+                    cursor.execute('SELECT %s' % sql, params)
+                    return db_name, cursor.fetchone()[0]
+                finally:
+                    cursor.execute('USE %s' % original_db)
             finally:
-                cursor.execute('USE %s' % original_db)
                 cursor.execute('DROP DATABASE %s' % new_db)
 
     def test_database_name_longer_than_30_characters(self):
-        db_name = 'test_replace_database_name_longer_than_30'
+        db_name, result = self._replace_in_new_database('test_replace_database_name_longer_than_30')
         self.assertGreater(len(db_name), 30)
-        self.assertEqual(self._replace_in_new_database(db_name), 'some data')
+        self.assertEqual(result, 'some data')
 
     def test_collation_name_longer_than_30_characters(self):
         collation = 'Japanese_Bushu_Kakusu_100_CI_AS_KS_WS'
         self.assertGreater(len(collation), 30)
-        self.assertEqual(self._replace_in_new_database('test_replace_long_collation', collation), 'some data')
+        _, result = self._replace_in_new_database('test_replace_long_collation', collation)
+        self.assertEqual(result, 'some data')
