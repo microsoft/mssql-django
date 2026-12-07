@@ -4,6 +4,7 @@
 from django.core.management.color import no_style
 from django.db import connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 
 from ..models import Author, Comment, Post
 
@@ -40,3 +41,39 @@ class SqlFlushAllowCascadeTests(TestCase):
         self.assertFalse(Author.objects.exists())
         self.assertFalse(Post.objects.exists())
         self.assertFalse(Comment.objects.exists())
+
+    def test_allow_cascade_lists_each_table_once(self):
+        tables = [Author._meta.db_table, Post._meta.db_table]
+        statements = connection.ops.sql_flush(no_style(), tables, allow_cascade=True)
+        deletes = [stmt for stmt in statements if stmt.startswith('DELETE FROM ')]
+        self.assertEqual(len(deletes), len(set(deletes)))
+        for model in (Author, Post, Comment):
+            self.assertIn('DELETE FROM %s;' % connection.ops.quote_name(model._meta.db_table), deletes)
+
+    def test_allow_cascade_adds_one_query(self):
+        # sql_flush runs on every TransactionTestCase teardown: finding the
+        # referencing tables must not cost one query per table.
+        tables = [Author._meta.db_table, Post._meta.db_table, Comment._meta.db_table]
+        with CaptureQueriesContext(connection) as without_cascade:
+            connection.ops.sql_flush(no_style(), tables, allow_cascade=False)
+        with CaptureQueriesContext(connection) as with_cascade:
+            connection.ops.sql_flush(no_style(), tables, allow_cascade=True)
+        self.assertEqual(len(with_cascade) - len(without_cascade), 1)
+
+    def _execute(self, sql):
+        with connection.cursor() as cursor:
+            cursor.execute(sql)
+
+    def test_allow_cascade_qualifies_table_in_other_schema(self):
+        # A referencing table outside the default schema must not be mistaken
+        # for the table of the same name in the default schema.
+        schema = 'sql_flush_165'
+        table = '[%s].%s' % (schema, connection.ops.quote_name(Comment._meta.db_table))
+        self._execute('CREATE SCHEMA [%s]' % schema)
+        self.addCleanup(self._execute, 'DROP SCHEMA [%s]' % schema)
+        self._execute(
+            'CREATE TABLE %s (id int PRIMARY KEY, author_id int NOT NULL REFERENCES %s (id))'
+            % (table, connection.ops.quote_name(Author._meta.db_table))
+        )
+        self.addCleanup(self._execute, 'DROP TABLE %s' % table)
+        self.assertIn(table, self._deleted_tables(allow_cascade=True))

@@ -517,23 +517,37 @@ class DatabaseOperations(BaseDatabaseOperations):
         """
         Return `tables` plus every table whose foreign keys reference one of
         them, directly or through other referencing tables.
+
+        All foreign keys are read in one query, so the cost does not grow with
+        the number of tables. A table outside the connection's default schema
+        is matched and returned as '[schema].[table]'.
         """
+        cursor.execute(
+            "SELECT SCHEMA_NAME(r.schema_id), r.name, SCHEMA_NAME(p.schema_id), p.name, SCHEMA_NAME() "
+            "FROM sys.foreign_keys fk "
+            "INNER JOIN sys.tables r ON r.object_id = fk.referenced_object_id "
+            "INNER JOIN sys.tables p ON p.object_id = fk.parent_object_id "
+            "WHERE fk.parent_object_id <> fk.referenced_object_id")
+
+        def table_name(schema, name, default_schema):
+            if schema == default_schema:
+                return name
+            return '%s.%s' % (self.quote_name(schema), self.quote_name(name))
+
+        referencing = {}
+        for r_schema, r_name, p_schema, p_name, default_schema in cursor.fetchall():
+            referenced = self.quote_name(table_name(r_schema, r_name, default_schema)).lower()
+            referencing.setdefault(referenced, []).append(table_name(p_schema, p_name, default_schema))
+
         result = list(tables)
-        seen = {table.lower() for table in tables}
+        seen = {self.quote_name(table).lower() for table in tables}
         pending = list(tables)
         while pending:
-            table = pending.pop()
-            cursor.execute(
-                "SELECT DISTINCT OBJECT_NAME(parent_object_id) FROM sys.foreign_keys "
-                "WHERE referenced_object_id = OBJECT_ID(%s) "
-                "AND parent_object_id <> referenced_object_id",
-                [self.quote_name(table)],
-            )
-            for (referencing,) in cursor.fetchall():
-                if referencing.lower() not in seen:
-                    seen.add(referencing.lower())
-                    result.append(referencing)
-                    pending.append(referencing)
+            for table in referencing.get(self.quote_name(pending.pop()).lower(), ()):
+                if self.quote_name(table).lower() not in seen:
+                    seen.add(self.quote_name(table).lower())
+                    result.append(table)
+                    pending.append(table)
         return result
 
     def sql_flush(self, style, tables, *args, **kwargs):
