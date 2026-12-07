@@ -513,6 +513,29 @@ class DatabaseOperations(BaseDatabaseOperations):
     def _sql_flush_old(self, style, tables, sequences, allow_cascade=False):
         return sequences
 
+    def _tables_with_referencing(self, cursor, tables):
+        """
+        Return `tables` plus every table whose foreign keys reference one of
+        them, directly or through other referencing tables.
+        """
+        result = list(tables)
+        seen = {table.lower() for table in tables}
+        pending = list(tables)
+        while pending:
+            table = pending.pop()
+            cursor.execute(
+                "SELECT DISTINCT OBJECT_NAME(parent_object_id) FROM sys.foreign_keys "
+                "WHERE referenced_object_id = OBJECT_ID(%s) "
+                "AND parent_object_id <> referenced_object_id",
+                [self.quote_name(table)],
+            )
+            for (referencing,) in cursor.fetchall():
+                if referencing.lower() not in seen:
+                    seen.add(referencing.lower())
+                    result.append(referencing)
+                    pending.append(referencing)
+        return result
+
     def sql_flush(self, style, tables, *args, **kwargs):
         """
         Returns a list of SQL statements required to remove all data from
@@ -532,13 +555,16 @@ class DatabaseOperations(BaseDatabaseOperations):
         if not tables:
             return []
 
+        from django.db import connections
+        cursor = connections[self.connection.alias].cursor()
+
+        if kwargs.get('allow_cascade'):
+            tables = self._tables_with_referencing(cursor, tables)
+
         if django_version >= (3, 1):
             sequences = self._sql_flush_new(style, tables, *args, **kwargs)
         else:
             sequences = self._sql_flush_old(style, tables, *args, **kwargs)
-
-        from django.db import connections
-        cursor = connections[self.connection.alias].cursor()
 
         seqs = self._build_sequences(sequences, cursor)
 
