@@ -1470,6 +1470,76 @@ class TestMetaIndexesRetained(TransactionTestCase):
                     ),
                 )
 
+    def test_referenced_pk_widening_preserves_related_meta_indexes(self):
+        """
+        Widening a referenced primary key alters the ForeignKey column on the
+        related table, which drops every index on that table first. Meta.indexes
+        on the related table must be recreated afterwards (issue #617).
+
+        Split migrations only: the combined variant fails earlier with error
+        1913 on the ForeignKey index, which is issue #582.
+        """
+        for use_single_migration in [False]:
+
+            with self.subTest(single_migration=use_single_migration):
+                suffix = '_combined' if use_single_migration else '_split'
+                parent_name = f'TestRelIdxParent{suffix}'
+                child_name = f'TestRelIdxChild{suffix}'
+
+                operations_a = [
+                    migrations.CreateModel(
+                        name=parent_name,
+                        fields=[
+                            ('id', models.AutoField(primary_key=True)),
+                        ],
+                    ),
+                    migrations.CreateModel(
+                        name=child_name,
+                        fields=[
+                            ('id', models.AutoField(primary_key=True)),
+                            ('payload', models.CharField(max_length=20)),
+                            ('parent', models.ForeignKey(
+                                f'testapp.{parent_name}', on_delete=models.CASCADE,
+                            )),
+                        ],
+                    ),
+                    migrations.AddIndex(
+                        model_name=child_name.lower(),
+                        index=models.Index(fields=['payload'], name=f'idx_relchild{suffix}'),
+                    ),
+                ]
+
+                operations_b = [
+                    migrations.AlterField(
+                        model_name=parent_name.lower(),
+                        name='id',
+                        field=models.BigAutoField(primary_key=True),
+                    ),
+                ]
+
+                result = self._run_migration_test(
+                    operations_a=operations_a,
+                    operations_b=operations_b,
+                    migration_name_prefix='test_mc_relidx',
+                    model_name=child_name,
+                    use_single_migration=use_single_migration,
+                )
+
+                self._assert_named_index_columns(
+                    result.constraints,
+                    f'idx_relchild{suffix}',
+                    ['payload'],
+                    error_msg=(
+                        f"Meta.indexes entry on the related table was not recreated after widening "
+                        f"the referenced primary key ({self._get_context_description(use_single_migration)})."
+                    ),
+                )
+                self._assert_index_exists(
+                    result.constraints,
+                    expected_columns={'parent_id'},
+                    error_msg="ForeignKey index on the related table was not recreated.",
+                )
+
     def test_autofield_to_bigautofield_with_other_db_index_field_split(self):
         """
         Test that changing AutoField to BigAutoField preserves db_index=True indexes
