@@ -7,11 +7,11 @@ from django.test.utils import isolate_apps
 
 class TestDefaultConstraintOnSchemaQualifiedTable(TransactionTestCase):
     """
-    Adding a NOT NULL column to a table in a non-default schema (issue #402).
+    Dropping a column default on a table in a non-default schema (issue #402).
 
-    The default constraint created for the new column is looked up by table
-    name; a table named '[schema].[table]' was never found, so dropping the
-    constraint failed with "'<column>' is not a constraint".
+    The default constraint is looked up by table name; a table named
+    '[schema].[table]' was never found, so dropping the constraint failed
+    with "'<column>' is not a constraint".
     """
 
     available_apps = []
@@ -63,3 +63,24 @@ class TestDefaultConstraintOnSchemaQualifiedTable(TransactionTestCase):
             self.assertEqual(cursor.fetchall(), [(7,)])
         # Django drops the default after back-filling existing rows.
         self.assertEqual(self.default_constraints("added"), 0)
+
+    @isolate_apps("testapp")
+    def test_drop_db_default(self):
+        class Qualified(models.Model):
+            name = models.CharField(max_length=10)
+            num = models.IntegerField(db_default=5)
+
+            class Meta:
+                app_label = "testapp"
+                db_table = "[%s].[%s]" % (self.schema, self.table)
+
+        with connection.schema_editor() as editor:
+            editor.create_model(Qualified)
+        self.assertEqual(self.default_constraints("num"), 1)
+
+        old_field = Qualified._meta.get_field("num")
+        new_field = models.IntegerField()
+        new_field.set_attributes_from_name("num")
+        with connection.schema_editor() as editor:
+            editor.alter_field(Qualified, old_field, new_field, strict=True)
+        self.assertEqual(self.default_constraints("num"), 0)

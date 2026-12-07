@@ -360,7 +360,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                                           " t.schema_id = s.schema_id " \
                                           "WHERE" \
                                           " (t.name = %(table)s OR" \
-                                          "  t.object_id = OBJECT_ID(%(quoted_table)s, 'U')) AND" \
+                                          " t.object_id = OBJECT_ID(%(quoted_table)s, 'U')) AND" \
                                           " c.name = %(column)s"
     sql_alter_column_default = "ADD DEFAULT %(default)s FOR %(column)s"
     sql_alter_column_no_default = "DROP CONSTRAINT %(column)s"
