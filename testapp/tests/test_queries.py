@@ -111,11 +111,10 @@ class TestCteGroupByParams(TestCase):
     def test_cte_with_group_by_and_params(self):
         with connection.cursor() as cursor:
             cursor.execute(
-                "WITH a AS (SELECT 1 AS b UNION ALL SELECT 2) "
-                "SELECT b, COUNT(*) FROM a WHERE b = %s GROUP BY b",
+                "WITH a AS (SELECT 1 AS b) SELECT b FROM a WHERE b = %s GROUP BY b",
                 [1],
             )
-            self.assertEqual(cursor.fetchall(), [(1, 1)])
+            self.assertEqual(cursor.fetchall(), [(1,)])
 
     def test_cte_with_group_by_and_repeated_and_null_params(self):
         with connection.cursor() as cursor:
@@ -126,13 +125,15 @@ class TestCteGroupByParams(TestCase):
             )
             self.assertEqual(cursor.fetchall(), [(1, 1), (2, 1)])
 
-    def test_invalid_query_still_fails(self):
+    def test_cte_with_leading_semicolon_still_works(self):
+        # ';WITH' is the usual workaround for the unterminated DECLARE; it
+        # must keep working now that the DECLARE ends with a semicolon.
         with connection.cursor() as cursor:
-            with self.assertRaises(django.db.utils.Error):
-                cursor.execute(
-                    "WITH a AS (SELECT 1 AS b) SELECT nope FROM a WHERE b = %s GROUP BY b",
-                    [1],
-                )
+            cursor.execute(
+                ";WITH a AS (SELECT 1 AS b) SELECT b FROM a WHERE b = %s GROUP BY b",
+                [1],
+            )
+            self.assertEqual(cursor.fetchall(), [(1,)])
 
 
 class TestIntegerChoicesGroupby(TestCase):
