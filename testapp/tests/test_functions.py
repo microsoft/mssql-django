@@ -86,5 +86,7 @@ class ReplaceCollationLookupTests(SimpleTestCase):
     def test_collation_name_longer_than_30_characters(self):
         collation = 'Japanese_Bushu_Kakusu_100_CI_AS_KS_WS'
         self.assertGreater(len(collation), 30)
-        _, result = self._replace_in_new_database('test_replace_long_collation', collation)
+        db_name, result = self._replace_in_new_database('test_replace_coll', collation)
+        # A short database name, so only the collation name is over the limit.
+        self.assertLessEqual(len(db_name), 30)
         self.assertEqual(result, 'some data')
