@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the BSD license.
 
+import uuid
+
 from django.core.management.color import no_style
 from django.db import connection
 from django.test import TestCase
@@ -89,3 +91,25 @@ class SqlFlushAllowCascadeTests(TestCase):
         for model in (Post, Comment):
             self.assertIn(
                 'DELETE FROM %s;' % connection.ops.quote_name(model._meta.db_table), statements)
+
+    def test_allow_cascade_reseeds_cascaded_unmanaged_identity_table(self):
+        # A referencing table Django doesn't manage is not in sequence_list(),
+        # but reset_sequences must reseed its identity when the flush cascades.
+        table = connection.ops.quote_name('sql_flush_165_%s' % uuid.uuid4().hex[:8])
+        self._execute(
+            'CREATE TABLE %s (id int IDENTITY(1, 1) PRIMARY KEY, author_id int NOT NULL REFERENCES %s (id))'
+            % (table, connection.ops.quote_name(Author._meta.db_table))
+        )
+        self.addCleanup(self._execute, 'DROP TABLE %s' % table)
+        author = Author.objects.create(name='a')
+        for _ in range(3):
+            self._execute('INSERT INTO %s (author_id) VALUES (%d)' % (table, author.pk))
+        statements = connection.ops.sql_flush(
+            no_style(), [Author._meta.db_table], reset_sequences=True, allow_cascade=True
+        )
+        connection.ops.execute_sql_flush(statements)
+        author = Author.objects.create(name='b')
+        self._execute('INSERT INTO %s (author_id) VALUES (%d)' % (table, author.pk))
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT id FROM %s' % table)
+            self.assertEqual(cursor.fetchone()[0], 1)

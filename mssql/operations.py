@@ -523,14 +523,18 @@ class DatabaseOperations(BaseDatabaseOperations):
         and names are compared the way the database compares them (its
         collation, its default schema). A table outside the connection's
         default schema is returned as '[schema].[table]'.
+
+        Also returns the added tables that have an identity column, so their
+        identity can be reseeded too.
         """
         seeds = " UNION ALL ".join(
-            "SELECT 'seed', NULL, OBJECT_ID(N'{0}', 'U'), NULL, NULL, NULL".format(
+            "SELECT 'seed', NULL, OBJECT_ID(N'{0}', 'U'), NULL, NULL, NULL, NULL".format(
                 self.quote_name(table).replace("'", "''"))
             for table in tables)
         cursor.execute(
             "SELECT 'fk', fk.referenced_object_id, fk.parent_object_id, "
-            "SCHEMA_NAME(p.schema_id), p.name, SCHEMA_NAME() "
+            "SCHEMA_NAME(p.schema_id), p.name, SCHEMA_NAME(), "
+            "OBJECTPROPERTY(fk.parent_object_id, 'TableHasIdentity') "
             "FROM sys.foreign_keys fk "
             "INNER JOIN sys.tables p ON p.object_id = fk.parent_object_id "
             "WHERE fk.parent_object_id <> fk.referenced_object_id "
@@ -538,7 +542,8 @@ class DatabaseOperations(BaseDatabaseOperations):
 
         referencing = {}
         pending = []
-        for kind, referenced_id, object_id, schema, name, default_schema in cursor.fetchall():
+        has_identity = set()
+        for kind, referenced_id, object_id, schema, name, default_schema, identity in cursor.fetchall():
             if kind == 'seed':
                 if object_id is not None:
                     pending.append(object_id)
@@ -546,8 +551,11 @@ class DatabaseOperations(BaseDatabaseOperations):
             if schema != default_schema:
                 name = '%s.%s' % (self.quote_name(schema), self.quote_name(name))
             referencing.setdefault(referenced_id, []).append((object_id, name))
+            if identity:
+                has_identity.add(object_id)
 
         result = list(tables)
+        added_with_identity = []
         seen = set(pending)
         while pending:
             for object_id, name in referencing.get(pending.pop(), ()):
@@ -555,7 +563,9 @@ class DatabaseOperations(BaseDatabaseOperations):
                     seen.add(object_id)
                     result.append(name)
                     pending.append(object_id)
-        return result
+                    if object_id in has_identity:
+                        added_with_identity.append(name)
+        return result, added_with_identity
 
     def sql_flush(self, style, tables, *args, **kwargs):
         """
@@ -579,11 +589,21 @@ class DatabaseOperations(BaseDatabaseOperations):
         from django.db import connections
         cursor = connections[self.connection.alias].cursor()
 
+        cascaded_identity_tables = []
         if kwargs.get('allow_cascade'):
-            tables = self._tables_with_referencing(cursor, tables)
+            tables, cascaded_identity_tables = self._tables_with_referencing(cursor, tables)
 
         if django_version >= (3, 1):
             sequences = self._sql_flush_new(style, tables, *args, **kwargs)
+            if kwargs.get('reset_sequences'):
+                # Cascaded tables that Django doesn't manage aren't in
+                # sequence_list(); reseed their identity as well.
+                known = {sequence['table'].lower() for sequence in sequences}
+                sequences = sequences + [
+                    {'table': table, 'column': None}
+                    for table in cascaded_identity_tables
+                    if table.lower() not in known
+                ]
         else:
             sequences = self._sql_flush_old(style, tables, *args, **kwargs)
 
