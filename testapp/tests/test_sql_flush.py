@@ -77,3 +77,15 @@ class SqlFlushAllowCascadeTests(TestCase):
         )
         self.addCleanup(self._execute, 'DROP TABLE %s' % table)
         self.assertIn(table, self._deleted_tables(allow_cascade=True))
+
+    def test_allow_cascade_from_default_schema_qualified_table(self):
+        # A table given as '[default schema].[table]' is the same table as its
+        # unqualified name, so its referencing tables are flushed too.
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT SCHEMA_NAME()')
+            default_schema = cursor.fetchone()[0]
+        table = '[%s].%s' % (default_schema, connection.ops.quote_name(Author._meta.db_table))
+        statements = connection.ops.sql_flush(no_style(), [table], allow_cascade=True)
+        for model in (Post, Comment):
+            self.assertIn(
+                'DELETE FROM %s;' % connection.ops.quote_name(model._meta.db_table), statements)

@@ -518,36 +518,43 @@ class DatabaseOperations(BaseDatabaseOperations):
         Return `tables` plus every table whose foreign keys reference one of
         them, directly or through other referencing tables.
 
-        All foreign keys are read in one query, so the cost does not grow with
-        the number of tables. A table outside the connection's default schema
-        is matched and returned as '[schema].[table]'.
+        One query reads all foreign keys and resolves the given tables to
+        their object ids, so the cost does not grow with the number of tables
+        and names are compared the way the database compares them (its
+        collation, its default schema). A table outside the connection's
+        default schema is returned as '[schema].[table]'.
         """
+        seeds = " UNION ALL ".join(
+            "SELECT 'seed', NULL, OBJECT_ID(N'{0}', 'U'), NULL, NULL, NULL".format(
+                self.quote_name(table).replace("'", "''"))
+            for table in tables)
         cursor.execute(
-            "SELECT SCHEMA_NAME(r.schema_id), r.name, SCHEMA_NAME(p.schema_id), p.name, SCHEMA_NAME() "
+            "SELECT 'fk', fk.referenced_object_id, fk.parent_object_id, "
+            "SCHEMA_NAME(p.schema_id), p.name, SCHEMA_NAME() "
             "FROM sys.foreign_keys fk "
-            "INNER JOIN sys.tables r ON r.object_id = fk.referenced_object_id "
             "INNER JOIN sys.tables p ON p.object_id = fk.parent_object_id "
-            "WHERE fk.parent_object_id <> fk.referenced_object_id")
-
-        def table_name(schema, name, default_schema):
-            if schema == default_schema:
-                return name
-            return '%s.%s' % (self.quote_name(schema), self.quote_name(name))
+            "WHERE fk.parent_object_id <> fk.referenced_object_id "
+            "UNION ALL " + seeds)
 
         referencing = {}
-        for r_schema, r_name, p_schema, p_name, default_schema in cursor.fetchall():
-            referenced = self.quote_name(table_name(r_schema, r_name, default_schema)).lower()
-            referencing.setdefault(referenced, []).append(table_name(p_schema, p_name, default_schema))
+        pending = []
+        for kind, referenced_id, object_id, schema, name, default_schema in cursor.fetchall():
+            if kind == 'seed':
+                if object_id is not None:
+                    pending.append(object_id)
+                continue
+            if schema != default_schema:
+                name = '%s.%s' % (self.quote_name(schema), self.quote_name(name))
+            referencing.setdefault(referenced_id, []).append((object_id, name))
 
         result = list(tables)
-        seen = {self.quote_name(table).lower() for table in tables}
-        pending = list(tables)
+        seen = set(pending)
         while pending:
-            for table in referencing.get(self.quote_name(pending.pop()).lower(), ()):
-                if self.quote_name(table).lower() not in seen:
-                    seen.add(self.quote_name(table).lower())
-                    result.append(table)
-                    pending.append(table)
+            for object_id, name in referencing.get(pending.pop(), ()):
+                if object_id not in seen:
+                    seen.add(object_id)
+                    result.append(name)
+                    pending.append(object_id)
         return result
 
     def sql_flush(self, style, tables, *args, **kwargs):
