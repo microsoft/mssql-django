@@ -598,11 +598,13 @@ class DatabaseOperations(BaseDatabaseOperations):
             if kwargs.get('reset_sequences'):
                 # Cascaded tables that Django doesn't manage aren't in
                 # sequence_list(); reseed their identity as well.
-                known = {sequence['table'].lower() for sequence in sequences}
+                # Compared exactly: on a case-sensitive database 'Foo' and
+                # 'foo' are different tables, and reseeding one twice is harmless.
+                known = {sequence['table'] for sequence in sequences}
                 sequences = sequences + [
                     {'table': table, 'column': None}
                     for table in cascaded_identity_tables
-                    if table.lower() not in known
+                    if table not in known
                 ]
         else:
             sequences = self._sql_flush_old(style, tables, *args, **kwargs)
