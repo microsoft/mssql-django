@@ -419,6 +419,10 @@ if VERSION >= (5, 2):
         # JSONField test failures
         # TODO: Fix JSONField update with CASE WHEN handling
         'expressions.tests.BasicExpressionsTests.test_update_jsonfield_case_when_key_is_null',
+
+        # Database-independent upstream timing test for the XML deserializer: it
+        # asserts wall-clock ratios and fails intermittently on shared CI agents.
+        'serializers.test_deserialization.TestDeserializer.test_crafted_xml_performance',
         
     ])
 

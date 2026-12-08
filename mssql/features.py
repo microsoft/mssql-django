@@ -98,6 +98,15 @@ class DatabaseFeatures(BaseDatabaseFeatures):
         return self.connection.sql_server_version >= 2016 or self.connection.to_azure_sql_db
 
     @cached_property
+    def supports_native_json_type(self):
+        # SQL Server 2025 and current Azure SQL offerings expose the json data
+        # type; Managed Instance depends on its update policy, so probe for it.
+        # Only the system type counts, not a user-defined type named json.
+        with self.connection.cursor() as cursor:
+            cursor.execute("SELECT 1 FROM sys.types WHERE name = N'json' AND is_user_defined = 0")
+            return cursor.fetchone() is not None
+
+    @cached_property
     def introspected_field_types(self):
         return {
             **super().introspected_field_types,
