@@ -4443,6 +4443,46 @@ class TestPkWideningMigrations(TransactionTestCase):
         with self.assertRaises(IntegrityError), transaction.atomic():
             child.objects.create(name='b', code='c')
 
+    def test_combined_widening_onetoone_child_with_queued_indexes(self):
+        """Combined creation and widening leave the child's queued indexes to deferred_sql."""
+        combined_migration = Migration('queued_index_combined', 'testapp')
+        combined_migration.operations = [
+            migrations.CreateModel(
+                name='QueuedIndexParent',
+                fields=[('id', models.AutoField(primary_key=True))],
+            ),
+            migrations.CreateModel(
+                name='QueuedIndexChild',
+                fields=[
+                    ('id', models.AutoField(primary_key=True)),
+                    ('parent', models.OneToOneField(
+                        to='testapp.queuedindexparent', on_delete=models.CASCADE,
+                    )),
+                    ('payload', models.CharField(max_length=20, db_index=True)),
+                    ('other', models.CharField(max_length=20)),
+                ],
+                options={'unique_together': {('payload', 'other')}},
+            ),
+            migrations.AlterField(
+                model_name='queuedindexparent',
+                name='id',
+                field=models.BigAutoField(primary_key=True),
+            ),
+        ]
+        conn = django.db.connections[DEFAULT_DB_ALIAS]
+        with conn.schema_editor(atomic=True) as editor:
+            final_state = combined_migration.apply(ProjectState(), editor)
+
+        parent = final_state.apps.get_model('testapp', 'QueuedIndexParent')
+        child = final_state.apps.get_model('testapp', 'QueuedIndexChild')
+        self.assertEqual(self._plain_indexes(get_constraints(child._meta.db_table), 'payload'), 1)
+        first, second = parent.objects.create(), parent.objects.create()
+        child.objects.create(parent=first, payload='a', other='x')
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            child.objects.create(parent=first, payload='b', other='y')
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            child.objects.create(parent=second, payload='a', other='x')
+
     def _assert_widening_preserves_downstream_foreign_keys(self, shared_pk):
         suffix = 'SharedPk' if shared_pk else 'ToFieldUnique'
         parent_name = 'Cascade%sParent' % suffix

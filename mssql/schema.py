@@ -722,9 +722,10 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             not field.many_to_many and field.null and field.unique
         )
 
-    def _column_create_already_queued(self, table, column, post_actions):
-        """Whether a CREATE for `column`'s filtered unique index is already queued
-        in self.deferred_sql or post_actions/other_actions.
+    def _column_create_already_queued(self, table, columns, post_actions, template=None):
+        """Whether a CREATE on exactly `columns` using `template` (the filtered
+        unique index by default) is already queued in self.deferred_sql or
+        post_actions/other_actions.
 
         Deliberately avoids str()-comparing against not-yet-executed Statements:
         a Statement's IndexName part memoizes its generated name on first
@@ -734,15 +735,16 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         string comparison would see a stale name and wrongly conclude the
         pending statement is unrelated - creating a duplicate index here that
         collides with the stale one once self.deferred_sql is flushed.
-        references_column() reads the live (possibly renamed) column list
-        directly and never touches the memoized name.
+        The Statement's Columns part holds the live (possibly renamed) table
+        and column list and never touches the memoized name.
         """
+        template = template or self.sql_create_unique_null
+
         def references(sql):
-            return (
-                isinstance(sql, DjStatement)
-                and sql.template == self.sql_create_unique_null
-                and sql.references_column(table, column)
-            )
+            if not isinstance(sql, DjStatement) or sql.template != template:
+                return False
+            part = sql.parts.get('columns')
+            return getattr(part, 'columns', None) == columns and part.references_table(table)
 
         return (
             any(references(sql) for sql in self.deferred_sql)
@@ -1409,7 +1411,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                     model, [field], sql=self.sql_create_unique_null, suffix="_uniq"
                 )
                 if not self._column_create_already_queued(
-                    model._meta.db_table, field.column, post_actions
+                    model._meta.db_table, [field.column], post_actions
                 ):
                     self.execute(statement)
 
@@ -1584,16 +1586,20 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             # constraint blocks above; nullable-unique fields via a filtered index below.
             for field in new_rel.related_model._meta.local_fields:
                 if self._field_should_be_indexed(new_rel.related_model, field):
-                    self.execute(
-                        self._create_index_sql(new_rel.related_model, [field])
-                    )
+                    if not self._column_create_already_queued(
+                        new_rel.related_model._meta.db_table, [field.column], other_actions,
+                        self.sql_create_index,
+                    ):
+                        self.execute(
+                            self._create_index_sql(new_rel.related_model, [field])
+                        )
                 elif self._field_needs_unique_null_index(field):
                     statement = self._create_index_sql(
                         new_rel.related_model, [field],
                         sql=self.sql_create_unique_null, suffix="_uniq",
                     )
                     if not self._column_create_already_queued(
-                        new_rel.related_model._meta.db_table, field.column, other_actions
+                        new_rel.related_model._meta.db_table, [field.column], other_actions
                     ):
                         self.execute(statement)
             # Restore unique_together clauses
@@ -1604,9 +1610,13 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 # We need to pass fields instead of columns when using >= Django 4.0 because
                 # of a backwards incompatible change to _create_unique_sql
                 if django_version >= (4, 0):
-                    self.execute(
-                        self._create_unique_sql(new_rel.related_model, fields, condition=condition)
-                    )
+                    if not self._column_create_already_queued(
+                        new_rel.related_model._meta.db_table, columns, other_actions,
+                        self.sql_create_unique_index,
+                    ):
+                        self.execute(
+                            self._create_unique_sql(new_rel.related_model, fields, condition=condition)
+                        )
                 else:
                     self.execute(
                         self._create_unique_sql(new_rel.related_model, columns, condition=condition)
