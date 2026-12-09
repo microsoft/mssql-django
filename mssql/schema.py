@@ -722,12 +722,12 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             not field.many_to_many and field.null and field.unique
         )
 
-    def _column_create_already_queued(self, table, columns, post_actions, template=None):
-        """Whether a CREATE on exactly `columns` using `template` (the filtered
-        unique index by default) is already queued in self.deferred_sql or
-        post_actions/other_actions.
+    def _statement_already_queued(self, statement, post_actions):
+        """Whether an equivalent CREATE of `statement` (same template, table,
+        columns, predicate and INCLUDE list) is already queued in
+        self.deferred_sql or post_actions/other_actions.
 
-        Deliberately avoids str()-comparing against not-yet-executed Statements:
+        Deliberately avoids str()-comparing whole not-yet-executed Statements:
         a Statement's IndexName part memoizes its generated name on first
         __str__ and never recomputes it. If some other str() call (e.g. this
         same check, run earlier for a different field) froze that name before
@@ -736,19 +736,29 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         pending statement is unrelated - creating a duplicate index here that
         collides with the stale one once self.deferred_sql is flushed.
         The Statement's Columns part holds the live (possibly renamed) table
-        and column list and never touches the memoized name.
+        and column list; only the name-free predicate and INCLUDE parts are
+        rendered, so a queued conditional index on the same columns is not
+        mistaken for an unconditional one.
         """
-        template = template or self.sql_create_unique_null
+        target = statement.parts['columns']
 
-        def references(sql):
-            if not isinstance(sql, DjStatement) or sql.template != template:
+        def rendered(sql, part):
+            return str(sql.parts.get(part) or '')
+
+        def equivalent(sql):
+            if not isinstance(sql, DjStatement) or sql.template != statement.template:
                 return False
-            part = sql.parts.get('columns')
-            return getattr(part, 'columns', None) == columns and part.references_table(table)
+            columns = sql.parts.get('columns')
+            return (
+                getattr(columns, 'columns', None) == target.columns
+                and columns.references_table(target.table)
+                and rendered(sql, 'condition') == rendered(statement, 'condition')
+                and rendered(sql, 'include') == rendered(statement, 'include')
+            )
 
         return (
-            any(references(sql) for sql in self.deferred_sql)
-            or any(references(action[0]) for action in post_actions)
+            any(equivalent(sql) for sql in self.deferred_sql)
+            or any(equivalent(action[0]) for action in post_actions)
         )
 
     def _alter_field(self, model, old_field, new_field, old_type, new_type,
@@ -1410,9 +1420,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 statement = self._create_index_sql(
                     model, [field], sql=self.sql_create_unique_null, suffix="_uniq"
                 )
-                if not self._column_create_already_queued(
-                    model._meta.db_table, [field.column], post_actions
-                ):
+                if not self._statement_already_queued(statement, post_actions):
                     self.execute(statement)
 
             # --------------------------------------------------------------------------------
@@ -1586,23 +1594,19 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             # constraint blocks above; nullable-unique fields via a filtered index below.
             for field in new_rel.related_model._meta.local_fields:
                 if self._field_should_be_indexed(new_rel.related_model, field):
-                    if not self._column_create_already_queued(
-                        new_rel.related_model._meta.db_table, [field.column], other_actions,
-                        self.sql_create_index,
-                    ):
-                        self.execute(
-                            self._create_index_sql(new_rel.related_model, [field])
-                        )
+                    statement = self._create_index_sql(new_rel.related_model, [field])
+                    if not self._statement_already_queued(statement, other_actions):
+                        self.execute(statement)
                 elif self._field_needs_unique_null_index(field):
                     statement = self._create_index_sql(
                         new_rel.related_model, [field],
                         sql=self.sql_create_unique_null, suffix="_uniq",
                     )
-                    if not self._column_create_already_queued(
-                        new_rel.related_model._meta.db_table, [field.column], other_actions
-                    ):
+                    if not self._statement_already_queued(statement, other_actions):
                         self.execute(statement)
-            # Restore unique_together clauses
+            # Restore unique_together clauses. A legacy constraint-backed one holding the
+            # related column was already recreated above under the same generated name.
+            restored_unique_names = {self.quote_name(name) for name in related_unique_constraints}
             for field_names in new_rel.related_model._meta.unique_together:
                 columns = [new_rel.related_model._meta.get_field(field).column for field in field_names]
                 fields = [new_rel.related_model._meta.get_field(field) for field in field_names]
@@ -1610,13 +1614,14 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 # We need to pass fields instead of columns when using >= Django 4.0 because
                 # of a backwards incompatible change to _create_unique_sql
                 if django_version >= (4, 0):
-                    if not self._column_create_already_queued(
-                        new_rel.related_model._meta.db_table, columns, other_actions,
-                        self.sql_create_unique_index,
+                    statement = self._create_unique_sql(
+                        new_rel.related_model, fields, condition=condition
+                    )
+                    if (
+                        str(statement.parts['name']) not in restored_unique_names
+                        and not self._statement_already_queued(statement, other_actions)
                     ):
-                        self.execute(
-                            self._create_unique_sql(new_rel.related_model, fields, condition=condition)
-                        )
+                        self.execute(statement)
                 else:
                     self.execute(
                         self._create_unique_sql(new_rel.related_model, columns, condition=condition)

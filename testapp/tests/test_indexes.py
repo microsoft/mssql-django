@@ -4483,6 +4483,104 @@ class TestPkWideningMigrations(TransactionTestCase):
         with self.assertRaises(IntegrityError), transaction.atomic():
             child.objects.create(parent=second, payload='a', other='x')
 
+    def test_combined_widening_keeps_unique_together_beside_queued_conditional_constraint(self):
+        """A queued conditional constraint on the same columns is not unique_together."""
+        combined_migration = Migration('conditional_beside_ut_combined', 'testapp')
+        combined_migration.operations = [
+            migrations.CreateModel(
+                name='ConditionalBesideUtParent',
+                fields=[('id', models.AutoField(primary_key=True))],
+            ),
+            migrations.CreateModel(
+                name='ConditionalBesideUtChild',
+                fields=[
+                    ('id', models.AutoField(primary_key=True)),
+                    ('parent', models.ForeignKey(
+                        to='testapp.conditionalbesideutparent', on_delete=models.CASCADE,
+                        db_index=False,
+                    )),
+                    ('a', models.CharField(max_length=20)),
+                    ('b', models.CharField(max_length=20)),
+                    ('active', models.BooleanField(default=True)),
+                ],
+                options={'constraints': [
+                    UniqueConstraint(
+                        fields=['a', 'b'], condition=models.Q(active=True),
+                        name='conditional_beside_ut_active_ab',
+                    ),
+                ]},
+            ),
+            migrations.AlterUniqueTogether('conditionalbesideutchild', {('a', 'b')}),
+            migrations.AlterField(
+                model_name='conditionalbesideutparent',
+                name='id',
+                field=models.BigAutoField(primary_key=True),
+            ),
+        ]
+        conn = django.db.connections[DEFAULT_DB_ALIAS]
+        with conn.schema_editor(atomic=True) as editor:
+            final_state = combined_migration.apply(ProjectState(), editor)
+
+        parent = final_state.apps.get_model('testapp', 'ConditionalBesideUtParent')
+        child = final_state.apps.get_model('testapp', 'ConditionalBesideUtChild')
+        owner = parent.objects.create()
+        child.objects.create(parent=owner, a='x', b='y', active=False)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            child.objects.create(parent=owner, a='x', b='y', active=False)
+
+    def test_widening_keeps_legacy_constraint_backed_unique_together(self):
+        """A unique_together still stored as a UNIQUE constraint survives widening."""
+        initial_migration = Migration('legacy_ut_initial', 'testapp')
+        initial_migration.operations = [
+            migrations.CreateModel(
+                name='LegacyUtParent',
+                fields=[('id', models.AutoField(primary_key=True))],
+            ),
+            migrations.CreateModel(
+                name='LegacyUtChild',
+                fields=[
+                    ('id', models.AutoField(primary_key=True)),
+                    ('parent', models.ForeignKey(
+                        to='testapp.legacyutparent', on_delete=models.CASCADE, db_index=False,
+                    )),
+                    ('a', models.CharField(max_length=20)),
+                ],
+                options={'unique_together': {('parent', 'a')}},
+            ),
+        ]
+        widen_migration = Migration('legacy_ut_widen', 'testapp')
+        widen_migration.operations = [
+            migrations.AlterField(
+                model_name='legacyutparent',
+                name='id',
+                field=models.BigAutoField(primary_key=True),
+            ),
+        ]
+        conn = django.db.connections[DEFAULT_DB_ALIAS]
+        with conn.schema_editor(atomic=True) as editor:
+            project_state = initial_migration.apply(ProjectState(), editor)
+
+        # Older backend versions enforced unique_together with a UNIQUE constraint.
+        table = project_state.apps.get_model('testapp', 'LegacyUtChild')._meta.db_table
+        name = next(
+            name for name, info in get_constraints(table).items()
+            if info['unique'] and info['columns'] == ['parent_id', 'a']
+        )
+        with conn.cursor() as cursor:
+            cursor.execute('DROP INDEX [%s] ON [%s]' % (name, table))
+            cursor.execute('ALTER TABLE [%s] ADD CONSTRAINT [%s] UNIQUE ([parent_id], [a])' % (table, name))
+
+        with conn.schema_editor(atomic=True) as editor:
+            final_state = widen_migration.apply(project_state, editor)
+
+        parent = final_state.apps.get_model('testapp', 'LegacyUtParent')
+        child = final_state.apps.get_model('testapp', 'LegacyUtChild')
+        self.assertTrue(get_constraints(table)[name]['unique_constraint'])
+        owner = parent.objects.create()
+        child.objects.create(parent=owner, a='x')
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            child.objects.create(parent=owner, a='x')
+
     def _assert_widening_preserves_downstream_foreign_keys(self, shared_pk):
         suffix = 'SharedPk' if shared_pk else 'ToFieldUnique'
         parent_name = 'Cascade%sParent' % suffix
