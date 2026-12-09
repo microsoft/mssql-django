@@ -4581,6 +4581,55 @@ class TestPkWideningMigrations(TransactionTestCase):
         with self.assertRaises(IntegrityError), transaction.atomic():
             child.objects.create(parent=owner, a='x')
 
+    def test_combined_widening_keeps_unique_together_beside_identical_named_constraint(self):
+        """An identically defined, differently named constraint is not unique_together."""
+        combined_migration = Migration('same_definition_combined', 'testapp')
+        combined_migration.operations = [
+            migrations.CreateModel(
+                name='SameDefinitionParent',
+                fields=[('id', models.AutoField(primary_key=True))],
+            ),
+            migrations.CreateModel(
+                name='SameDefinitionChild',
+                fields=[
+                    ('id', models.AutoField(primary_key=True)),
+                    ('parent', models.ForeignKey(
+                        to='testapp.samedefinitionparent', on_delete=models.CASCADE,
+                        db_index=False,
+                    )),
+                    ('email', models.CharField(max_length=50, null=True)),
+                ],
+                options={'constraints': [
+                    UniqueConstraint(
+                        fields=['email'], condition=models.Q(email__isnull=False),
+                        name='same_definition_email_present',
+                    ),
+                ]},
+            ),
+            migrations.AlterUniqueTogether('samedefinitionchild', {('email',)}),
+            migrations.AlterField(
+                model_name='samedefinitionparent',
+                name='id',
+                field=models.BigAutoField(primary_key=True),
+            ),
+        ]
+        remove_migration = Migration('same_definition_remove', 'testapp')
+        remove_migration.operations = [
+            migrations.RemoveConstraint('samedefinitionchild', 'same_definition_email_present'),
+        ]
+        conn = django.db.connections[DEFAULT_DB_ALIAS]
+        with conn.schema_editor(atomic=True) as editor:
+            project_state = combined_migration.apply(ProjectState(), editor)
+        with conn.schema_editor(atomic=True) as editor:
+            final_state = remove_migration.apply(project_state, editor)
+
+        parent = final_state.apps.get_model('testapp', 'SameDefinitionParent')
+        child = final_state.apps.get_model('testapp', 'SameDefinitionChild')
+        owner = parent.objects.create()
+        child.objects.create(parent=owner, email='a@x')
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            child.objects.create(parent=owner, email='a@x')
+
     def _assert_widening_preserves_downstream_foreign_keys(self, shared_pk):
         suffix = 'SharedPk' if shared_pk else 'ToFieldUnique'
         parent_name = 'Cascade%sParent' % suffix

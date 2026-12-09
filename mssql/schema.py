@@ -738,12 +738,21 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         The Statement's Columns part holds the live (possibly renamed) table
         and column list; only the name-free predicate and INCLUDE parts are
         rendered, so a queued conditional index on the same columns is not
-        mistaken for an unconditional one.
+        mistaken for an unconditional one. Names are compared by identity
+        (a generated IndexName's live table, columns and suffix, or an explicit
+        name's text) so an identically defined but differently named
+        constraint does not stand in for this index either.
         """
         target = statement.parts['columns']
 
         def rendered(sql, part):
             return str(sql.parts.get(part) or '')
+
+        def name_identity(sql):
+            name = sql.parts.get('name')
+            if isinstance(name, IndexName):
+                return (name.table, list(name.columns), name.suffix)
+            return str(name)
 
         def equivalent(sql):
             if not isinstance(sql, DjStatement) or sql.template != statement.template:
@@ -752,6 +761,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             return (
                 getattr(columns, 'columns', None) == target.columns
                 and columns.references_table(target.table)
+                and name_identity(sql) == name_identity(statement)
                 and rendered(sql, 'condition') == rendered(statement, 'condition')
                 and rendered(sql, 'include') == rendered(statement, 'include')
             )
