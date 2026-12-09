@@ -4283,6 +4283,72 @@ class TestPkWideningMigrations(TransactionTestCase):
             if info['index'] and not info['unique'] and info['columns'] == [column]
         )
 
+    def test_altering_unique_to_field_type_updates_related_column(self):
+        """A unique to_field type change widens its FK column before restoration."""
+        initial_migration = Migration('unique_to_field_initial', 'testapp')
+        initial_migration.operations = [
+            migrations.CreateModel(
+                name='UniqueToFieldParent',
+                fields=[
+                    ('id', models.AutoField(primary_key=True)),
+                    ('code', models.PositiveIntegerField(unique=True)),
+                ],
+            ),
+            migrations.CreateModel(
+                name='UniqueToFieldChild',
+                fields=[
+                    ('id', models.AutoField(primary_key=True)),
+                    ('parent', models.ForeignKey(
+                        to='testapp.uniquetofieldparent',
+                        to_field='code',
+                        related_name='+',
+                        on_delete=models.CASCADE,
+                    )),
+                ],
+            ),
+        ]
+        alter_migration = Migration('unique_to_field_alter', 'testapp')
+        alter_migration.operations = [
+            migrations.AlterField(
+                model_name='uniquetofieldparent',
+                name='code',
+                field=models.CharField(max_length=100, unique=True),
+            ),
+        ]
+        conn = django.db.connections[DEFAULT_DB_ALIAS]
+        with conn.schema_editor(atomic=True) as editor:
+            project_state = initial_migration.apply(ProjectState(), editor)
+
+        parent = project_state.apps.get_model('testapp', 'UniqueToFieldParent')
+        child = project_state.apps.get_model('testapp', 'UniqueToFieldChild')
+        parent.objects.create(code=1)
+        child.objects.create(parent_id=1)
+
+        with conn.schema_editor(atomic=True) as editor:
+            final_state = alter_migration.apply(project_state, editor)
+
+        parent = final_state.apps.get_model('testapp', 'UniqueToFieldParent')
+        child = final_state.apps.get_model('testapp', 'UniqueToFieldChild')
+        self.assertEqual(list(child.objects.values_list('parent_id', flat=True)), ['1'])
+        constraints = get_constraints(child._meta.db_table)
+        self.assertTrue(any(
+            info['columns'] == ['parent_id']
+            and info['foreign_key'] == (parent._meta.db_table, 'code')
+            for info in constraints.values()
+        ))
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            child.objects.create(parent_id='missing')
+        with conn.cursor() as cursor:
+            column_types = []
+            for model, column in ((parent, 'code'), (child, 'parent_id')):
+                cursor.execute(
+                    'SELECT TYPE_NAME(system_type_id) FROM sys.columns '
+                    'WHERE object_id = OBJECT_ID(%s) AND name = %s',
+                    [model._meta.db_table, column],
+                )
+                column_types.append(cursor.fetchone())
+        self.assertEqual(column_types, [('nvarchar',), ('nvarchar',)])
+
     def _assert_widening_preserves_downstream_foreign_keys(self, shared_pk):
         suffix = 'SharedPk' if shared_pk else 'ToFieldUnique'
         parent_name = 'Cascade%sParent' % suffix
