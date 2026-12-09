@@ -1365,7 +1365,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 # AutoField changes drop ALL indexes - restore ALL db_index=True fields.
                 # Nullable unique fields are enforced by a filtered unique index (not a
                 # db_index, not a CONSTRAINT); collect them separately and restore below.
-                for field in model._meta.fields:
+                for field in model._meta.local_fields:
                     if self._field_should_be_indexed(model, field):
                         index_columns.append([field])
                     elif self._field_needs_unique_null_index(field):
@@ -1582,7 +1582,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 self.execute(statement)
             # Restore related_model indexes: NOT NULL unique fields via the PK/UNIQUE
             # constraint blocks above; nullable-unique fields via a filtered index below.
-            for field in new_rel.related_model._meta.fields:
+            for field in new_rel.related_model._meta.local_fields:
                 if self._field_should_be_indexed(new_rel.related_model, field):
                     self.execute(
                         self._create_index_sql(new_rel.related_model, [field])
@@ -1611,6 +1611,14 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                     self.execute(
                         self._create_unique_sql(new_rel.related_model, columns, condition=condition)
                     )
+            # The wholesale drop above also removes index-backed Meta.indexes/constraints.
+            dropped_related_indexes = set(index_names)
+            self._restore_missing_meta_indexes(
+                new_rel.related_model, old_rel.field, new_rel.field, dropped_related_indexes
+            )
+            self._restore_dropped_meta_constraints(
+                new_rel.related_model, old_rel.field, new_rel.field, dropped_related_indexes
+            )
         # Does it have a foreign key?
         if (new_field.remote_field and
                 (fks_dropped or not old_field.remote_field or not old_field.db_constraint) and

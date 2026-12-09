@@ -20,6 +20,11 @@ All notable user-facing changes to mssql-django are documented in this file.
   original names, ordered columns, and enforcement when widening a referenced
   primary key, fixing SQL Server error 5074 on the related foreign key column
   ([#627]).
+- Restored related models' `Meta.indexes` and conditional `UniqueConstraint`
+  definitions, and skipped inherited fields on multi-table inheritance
+  children, when widening a referenced primary key or changing the type of a
+  unique `to_field` target, which now also widens its referencing columns
+  ([#627]).
 
 ## [2.0.0] - 2026-09-18
 

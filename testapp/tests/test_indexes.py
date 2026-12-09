@@ -4349,6 +4349,100 @@ class TestPkWideningMigrations(TransactionTestCase):
                 column_types.append(cursor.fetchone())
         self.assertEqual(column_types, [('nvarchar',), ('nvarchar',)])
 
+    def test_widening_restores_related_meta_indexes_and_conditional_constraints(self):
+        """The related-table cascade restores the child's Meta.indexes and constraints."""
+        initial_migration = Migration('related_meta_initial', 'testapp')
+        initial_migration.operations = [
+            migrations.CreateModel(
+                name='RelatedMetaParent',
+                fields=[('id', models.AutoField(primary_key=True))],
+            ),
+            migrations.CreateModel(
+                name='RelatedMetaChild',
+                fields=[
+                    ('id', models.AutoField(primary_key=True)),
+                    ('parent', models.OneToOneField(
+                        to='testapp.relatedmetaparent', on_delete=models.CASCADE,
+                    )),
+                    ('email', models.CharField(max_length=50)),
+                    ('active', models.BooleanField(default=True)),
+                ],
+                options={
+                    'indexes': [models.Index(fields=['email'], name='related_meta_email_idx')],
+                    'constraints': [
+                        UniqueConstraint(
+                            fields=['email'],
+                            condition=models.Q(active=True),
+                            name='related_meta_active_email_uniq',
+                        ),
+                    ],
+                },
+            ),
+        ]
+        widen_migration = Migration('related_meta_widen', 'testapp')
+        widen_migration.operations = [
+            migrations.AlterField(
+                model_name='relatedmetaparent',
+                name='id',
+                field=models.BigAutoField(primary_key=True),
+            ),
+        ]
+        conn = django.db.connections[DEFAULT_DB_ALIAS]
+        with conn.schema_editor(atomic=True) as editor:
+            project_state = initial_migration.apply(ProjectState(), editor)
+        with conn.schema_editor(atomic=True) as editor:
+            final_state = widen_migration.apply(project_state, editor)
+
+        parent = final_state.apps.get_model('testapp', 'RelatedMetaParent')
+        child = final_state.apps.get_model('testapp', 'RelatedMetaChild')
+        self.assertIn('related_meta_email_idx', get_constraints(child._meta.db_table))
+        first, second = parent.objects.create(), parent.objects.create()
+        child.objects.create(parent=first, email='a@x', active=True)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            child.objects.create(parent=second, email='a@x', active=True)
+
+    def test_widening_with_multi_table_inheritance_child(self):
+        """Inherited fields are not re-indexed on the child table during the cascade."""
+        initial_migration = Migration('mti_widen_initial', 'testapp')
+        initial_migration.operations = [
+            migrations.CreateModel(
+                name='MtiWidenBase',
+                fields=[
+                    ('id', models.AutoField(primary_key=True)),
+                    ('name', models.CharField(max_length=20, db_index=True)),
+                    ('code', models.CharField(max_length=20, null=True, unique=True)),
+                ],
+            ),
+            migrations.CreateModel(
+                name='MtiWidenChild',
+                fields=[
+                    ('mtiwidenbase_ptr', models.OneToOneField(
+                        to='testapp.mtiwidenbase', on_delete=models.CASCADE,
+                        parent_link=True, auto_created=True, primary_key=True, serialize=False,
+                    )),
+                ],
+                bases=('testapp.mtiwidenbase',),
+            ),
+        ]
+        widen_migration = Migration('mti_widen_widen', 'testapp')
+        widen_migration.operations = [
+            migrations.AlterField(
+                model_name='mtiwidenbase',
+                name='id',
+                field=models.BigAutoField(primary_key=True),
+            ),
+        ]
+        conn = django.db.connections[DEFAULT_DB_ALIAS]
+        with conn.schema_editor(atomic=True) as editor:
+            project_state = initial_migration.apply(ProjectState(), editor)
+        with conn.schema_editor(atomic=True) as editor:
+            final_state = widen_migration.apply(project_state, editor)
+
+        child = final_state.apps.get_model('testapp', 'MtiWidenChild')
+        child.objects.create(name='a', code='c')
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            child.objects.create(name='b', code='c')
+
     def _assert_widening_preserves_downstream_foreign_keys(self, shared_pk):
         suffix = 'SharedPk' if shared_pk else 'ToFieldUnique'
         parent_name = 'Cascade%sParent' % suffix
