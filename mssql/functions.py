@@ -10,7 +10,7 @@ from django.core import validators
 from django.core.exceptions import FieldError
 from django.db import NotSupportedError, connections, transaction
 from django.db.models import BooleanField, CheckConstraint, Q, Value
-from django.db.models.expressions import Case, Exists, ExpressionWrapper, OrderBy, Subquery, When, Window
+from django.db.models.expressions import Case, Exists, Expression, ExpressionWrapper, OrderBy, Subquery, When, Window
 from django.db.models.fields import BinaryField, Field
 from django.db.models.functions import Cast, NthValue, MD5, SHA1, SHA224, SHA256, SHA384, SHA512
 from django.db.models.functions.datetime import Now
@@ -421,6 +421,32 @@ def _json_object_predicate(expression):
     return None
 
 
+class _JSONObjectPredicate(Expression):
+    """
+    A predicate used as a JSONObject value, as a three-valued bit.
+
+    SQL Server can't select a predicate directly. CASE WHEN p THEN 1 ELSE 0 would turn
+    an unknown (NULL) result into false, so the false branch tests NOT (p) and anything
+    else falls through to NULL, matching backends that select the predicate as is.
+    """
+
+    output_field = BooleanField()
+
+    def __init__(self, predicate):
+        super().__init__()
+        self.predicate = predicate
+
+    def get_source_expressions(self):
+        return [self.predicate]
+
+    def set_source_expressions(self, exprs):
+        (self.predicate,) = exprs
+
+    def as_sql(self, compiler, connection):
+        sql, params = compiler.compile(self.predicate)
+        return 'CASE WHEN %s THEN 1 WHEN NOT (%s) THEN 0 END' % (sql, sql), (*params, *params)
+
+
 def _json_object_value(expression):
     """
     Keep boolean JSONObject values typed as bit so JSON_OBJECT() emits true/false.
@@ -433,10 +459,9 @@ def _json_object_value(expression):
     can't use a predicate as a value.
     """
     if _json_object_predicate(expression) is not None:
-        # Use the original expression in WHEN, not the unwrapped predicate, so wrappers
+        # Compile the original expression, not the unwrapped predicate, so wrappers
         # that change it (e.g. NegatedExpression for ~Q(...)) are kept.
-        expression = Case(When(expression, then=True), default=False, output_field=BooleanField())
-        return Cast(expression, BooleanField())
+        return Cast(_JSONObjectPredicate(expression), BooleanField())
     try:
         output_field = expression.output_field
     except FieldError:
