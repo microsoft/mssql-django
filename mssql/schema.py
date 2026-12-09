@@ -319,6 +319,22 @@ class Statement(DjStatement):
         return self.template == other.template and str(self.parts['name']) == str(other.parts['name'])
 
 
+class ExplicitIndexName(Table):
+    """Reference an explicitly named index in deferred schema SQL.
+
+    Renders its fixed name and keeps Table's references_index() and table
+    renames, but is not an IndexName, so it is never mistaken for a generated
+    index name on the same table and columns.
+    """
+
+    def __init__(self, table, name, quote_name):
+        super().__init__(table, quote_name)
+        self.name = name
+
+    def __str__(self):
+        return self.quote_name(self.name)
+
+
 class NullableColumns(Columns):
     """Reference nullable unique-index columns in deferred schema SQL."""
 
@@ -2285,17 +2301,23 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         indexes, ...).
         """
         if django_version >= (3, 2):
-            return super()._create_index_sql(
+            statement = super()._create_index_sql(
                 model, fields=fields, name=name, suffix=suffix, using=using,
                 db_tablespace=db_tablespace, col_suffixes=col_suffixes, sql=sql,
                 opclasses=opclasses, condition=condition, include=include,
                 expressions=expressions,
             )
-        return super()._create_index_sql(
-            model, fields=fields, name=name, suffix=suffix, using=using,
-            db_tablespace=db_tablespace, col_suffixes=col_suffixes, sql=sql,
-            opclasses=opclasses, condition=condition,
-        )
+        else:
+            statement = super()._create_index_sql(
+                model, fields=fields, name=name, suffix=suffix, using=using,
+                db_tablespace=db_tablespace, col_suffixes=col_suffixes, sql=sql,
+                opclasses=opclasses, condition=condition,
+            )
+        if name is not None and statement is not None:
+            statement.parts['name'] = ExplicitIndexName(
+                model._meta.db_table, name, self.quote_name
+            )
+        return statement
 
     def _validate_unique_constraint_condition(self, condition, constraint_name):
         """Recursively verify a conditional UniqueConstraint's Q tree only uses

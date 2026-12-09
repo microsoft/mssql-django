@@ -6,6 +6,7 @@ from django import VERSION
 from django.apps import apps
 from django.db import models, migrations
 from django.db import IntegrityError, transaction
+from django.db.backends.ddl_references import IndexName
 from django.db.migrations.migration import Migration
 from django.db.migrations.state import ProjectState
 from django.db.models import UniqueConstraint
@@ -4629,6 +4630,64 @@ class TestPkWideningMigrations(TransactionTestCase):
         child.objects.create(parent=owner, email='a@x')
         with self.assertRaises(IntegrityError), transaction.atomic():
             child.objects.create(parent=owner, email='a@x')
+
+    def test_combined_widening_keeps_db_index_beside_named_meta_index(self):
+        """A queued explicitly named Meta index is not the field's automatic index."""
+        combined_migration = Migration('named_index_combined', 'testapp')
+        combined_migration.operations = [
+            migrations.CreateModel(
+                name='NamedIndexParent',
+                fields=[('id', models.AutoField(primary_key=True))],
+            ),
+            migrations.CreateModel(
+                name='NamedIndexChild',
+                fields=[
+                    ('id', models.AutoField(primary_key=True)),
+                    ('parent', models.ForeignKey(
+                        to='testapp.namedindexparent', on_delete=models.CASCADE,
+                        db_index=False,
+                    )),
+                    ('payload', models.CharField(max_length=20)),
+                ],
+                options={'indexes': [models.Index(fields=['payload'], name='named_payload_idx')]},
+            ),
+            migrations.AlterField(
+                model_name='namedindexchild',
+                name='payload',
+                field=models.CharField(max_length=20, db_index=True),
+            ),
+            migrations.AlterField(
+                model_name='namedindexparent',
+                name='id',
+                field=models.BigAutoField(primary_key=True),
+            ),
+        ]
+        remove_migration = Migration('named_index_remove', 'testapp')
+        remove_migration.operations = [
+            migrations.RemoveIndex('namedindexchild', 'named_payload_idx'),
+        ]
+        conn = django.db.connections[DEFAULT_DB_ALIAS]
+        with conn.schema_editor(atomic=True) as editor:
+            project_state = combined_migration.apply(ProjectState(), editor)
+        with conn.schema_editor(atomic=True) as editor:
+            final_state = remove_migration.apply(project_state, editor)
+
+        child = final_state.apps.get_model('testapp', 'NamedIndexChild')
+        self.assertEqual(self._plain_indexes(get_constraints(child._meta.db_table), 'payload'), 1)
+
+    def test_named_index_statement_keeps_remove_index_cleanup(self):
+        """Explicit index names still match Django's deferred RemoveIndex cleanup."""
+        conn = django.db.connections[DEFAULT_DB_ALIAS]
+        editor = conn.schema_editor()
+        table = Question._meta.db_table
+        named = models.Index(fields=['question_text'], name='named_text_idx').create_sql(
+            Question, editor
+        )
+        generated = editor._create_index_sql(Question, [Question._meta.get_field('question_text')])
+
+        self.assertTrue(named.references_index(table, editor.quote_name('named_text_idx')))
+        self.assertEqual(str(named.parts['name']), editor.quote_name('named_text_idx'))
+        self.assertIsInstance(generated.parts['name'], IndexName)
 
     def _assert_widening_preserves_downstream_foreign_keys(self, shared_pk):
         suffix = 'SharedPk' if shared_pk else 'ToFieldUnique'
