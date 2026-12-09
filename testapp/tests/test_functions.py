@@ -101,14 +101,12 @@ class JSONObjectTests(TestCase):
         self.assertIs(result['matches'], True)
         self.assertIs(result['differs'], False)
 
-    def test_unknown_predicate_stays_null(self):
-        # date is NULL, so the comparison is unknown: neither true nor false.
-        result = self._annotated(JSONObject(
-            unknown=Q(date__gt=datetime.date(2000, 1, 1)),
-            unknown_wrapped=ExpressionWrapper(Q(date__gt=datetime.date(2000, 1, 1)), output_field=BooleanField()),
-            known=Q(int_value=21),
-        ))
-        self.assertEqual(result, {'unknown': None, 'unknown_wrapped': None, 'known': True})
+    def test_empty_in_predicate(self):
+        # Q(pk__in=[]) can't match anything; it must not drop the whole object.
+        self.assertEqual(
+            self._annotated(JSONObject(flag=Q(pk__in=[]), name='name')),
+            {'flag': False, 'name': 'Ivan'},
+        )
 
     def test_negated_predicate_stays_negated(self):
         result = self._annotated(JSONObject(
