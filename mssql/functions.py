@@ -9,7 +9,7 @@ from django.conf import settings
 from django.core import validators
 from django.db import NotSupportedError, connections, transaction
 from django.db.models import BooleanField, CheckConstraint, Q, Value
-from django.db.models.expressions import Case, Exists, ExpressionList, OrderBy, Subquery, When, Window
+from django.db.models.expressions import Case, Exists, OrderBy, Subquery, When, Window
 from django.db.models.fields import BinaryField, Field
 from django.db.models.functions import Cast, NthValue, MD5, SHA1, SHA224, SHA256, SHA384, SHA512
 from django.db.models.functions.datetime import Now
@@ -40,12 +40,6 @@ if VERSION >= (3, 1):
     else:
         # For Django 6.0+, we'll use connection.ops.compile_json_path()
         compile_json_path = None
-
-# Django 6.1 added a dedicated top-level JSONField __in lookup.
-if VERSION >= (6, 1):
-    from django.db.models.fields.json import JSONIn
-else:
-    JSONIn = None
 
 if VERSION >= (3, 2):
     from django.db.models.functions.math import Random
@@ -240,50 +234,9 @@ def mssql_split_parameter_list_as_sql(self, compiler, connection):
             sql = "INSERT INTO [#Temp_params] ([params]) VALUES " + ', '.join(['(%s)'] * len(sqls_params))
             cursor.execute(sql, sqls_params)
 
-    params_column = 'params'
-    if _uses_canonical_json_in(self, connection):
-        params_column = _canonical_json_sql(params_column)
-    in_clause = lhs + ' IN ' + '(SELECT %s from #Temp_params)' % params_column
+    in_clause = lhs + ' IN ' + '(SELECT params from #Temp_params)'
 
     return in_clause, ()
-
-
-def _uses_canonical_json_in(lookup, connection):
-    # A top-level JSONField __in compares JSON stored as text, so documents
-    # that differ only in whitespace don't match. Where the server has the
-    # json type, compare both sides in its normalized form instead. The
-    # decision must hold for the lhs and every rhs item, including the copy
-    # Django makes when it unwraps an ExpressionList rhs.
-    if JSONIn is None or not isinstance(lookup, JSONIn) or isinstance(lookup.lhs, KeyTransform):
-        return False
-    rhs = lookup.rhs
-    if not (isinstance(rhs, ExpressionList) or (lookup.rhs_is_direct_value() and rhs)):
-        return False
-    return connection.vendor == 'microsoft' and connection.features.supports_native_json_type
-
-
-def _canonical_json_sql(sql):
-    # The json type rejects top-level scalars, so wrap the document in an
-    # array. nvarchar(max) operands keep long parameters from truncating, and
-    # a binary collation keeps normalized strings (escapes decoded) distinct.
-    return (
-        "CAST(TRY_CAST(CAST(N'[' AS nvarchar(max)) + CAST(%s AS nvarchar(max)) + N']' AS json) "
-        "AS nvarchar(max)) COLLATE Latin1_General_100_BIN2" % sql
-    )
-
-
-def json_JSONIn_process_lhs(self, compiler, connection):
-    sql, params = json_in_process_lhs(self, compiler, connection)
-    if _uses_canonical_json_in(self, connection):
-        sql = _canonical_json_sql(sql)
-    return sql, params
-
-
-def json_JSONIn_resolve_expression_parameter(self, compiler, connection, sql, param):
-    sql, params = json_in_resolve_expression_parameter(self, compiler, connection, sql, param)
-    if _uses_canonical_json_in(self, connection):
-        sql = _canonical_json_sql(sql)
-    return sql, params
 
 
 def _tuple_lookup_rhs_query(rhs):
@@ -787,12 +740,6 @@ if VERSION >= (3, 1):
     key_transform_exact_process_rhs = KeyTransformExact.process_rhs
     KeyTransformExact.process_rhs = json_KeyTransformExact_process_rhs
     HasKeyLookup.as_microsoft = json_HasKeyLookup
-if JSONIn is not None:
-    # Keep the originals for other backends and for non-JSON-type servers.
-    json_in_process_lhs = JSONIn.process_lhs
-    json_in_resolve_expression_parameter = JSONIn.resolve_expression_parameter
-    JSONIn.process_lhs = json_JSONIn_process_lhs
-    JSONIn.resolve_expression_parameter = json_JSONIn_resolve_expression_parameter
 Cast.as_microsoft = sqlserver_cast
 Degrees.as_microsoft = sqlserver_degrees
 Radians.as_microsoft = sqlserver_radians

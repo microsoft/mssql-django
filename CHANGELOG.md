@@ -11,9 +11,6 @@ All notable user-facing changes to mssql-django are documented in this file.
   across `RenameField`-plus-`AlterField` migrations (split or combined),
   reused/multiple renames, optimizer-folded `CreateModel`, and
   `AutoField`/`BigAutoField` column-rename restoration ([#584]).
-- Matched top-level JSONField `__in` lookups against stored JSON that differs
-  only in whitespace on Django 6.1+, on servers with the native `json` type
-  (SQL Server 2025 and Azure SQL) ([#642]).
 
 ## [2.0.0] - 2026-09-18
 
@@ -172,4 +169,3 @@ All notable user-facing changes to mssql-django are documented in this file.
 [#605]: https://github.com/microsoft/mssql-django/pull/605
 [#609]: https://github.com/microsoft/mssql-django/pull/609
 [#613]: https://github.com/microsoft/mssql-django/pull/613
-[#642]: https://github.com/microsoft/mssql-django/pull/642

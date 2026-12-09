@@ -1,13 +1,11 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the BSD license.
 
-from unittest import mock, skipUnless
+from unittest import skipUnless
 
 from django import VERSION
 from django.db import NotSupportedError, connections
-from django.db.models import F, JSONField, Value
-from django.db.models.expressions import RawSQL
-from django.test import TestCase, skipUnlessDBFeature
+from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 
 if VERSION >= (3, 1):
@@ -195,115 +193,25 @@ class TestJSONField(TestCase):
         self.assertEqual(select_sql.upper().count("TRY_CONVERT(FLOAT"), 1)
 
 
-@skipUnless(VERSION >= (6, 1), "Django 6.1 added the top-level JSONField __in lookup")
-class TestJSONFieldInWhitespace(TestCase):
-    # Django 6.1.2 added test_in_json_whitespace: documents stored with
-    # different whitespace must still match a top-level __in lookup.
-    def _create_raw(self, raw):
-        return JSONModel.objects.create(value=RawSQL("%s", [raw]))
+@skipUnless(VERSION >= (3, 1), "JSONField not supported in Django versions < 3.1")
+class TestJSONFieldInLookup(TestCase):
+    # A top-level JSONField __in compares the stored JSON text exactly.
+    # Normalizing through the native json type broke these documents: it
+    # rounds exponent numbers, rejects ones outside numeric range, and an
+    # extra wrapping level pushes deep documents past its 128-level limit.
+    def test_in_keeps_exponent_numbers_distinct(self):
+        first = JSONModel.objects.create(value={"n": 1e-20})
+        second = JSONModel.objects.create(value={"n": 2e-20})
+        self.assertSequenceEqual(JSONModel.objects.filter(value__in=[{"n": 1e-20}]), [first])
+        self.assertSequenceEqual(JSONModel.objects.exclude(value__in=[{"n": 1e-20}]), [second])
 
-    @skipUnlessDBFeature("supports_native_json_type")
-    def test_in_matches_whitespace_variants(self):
-        tests = [
-            ('{"a":1}', {"a": 1}),
-            ('{ "a" : 1 }', {"a": 1}),
-            ("[1,2]", [1, 2]),
-            ("[ 1, 2 ]", [1, 2]),
-        ]
-        for raw, value in tests:
-            with self.subTest(raw=raw):
-                obj = self._create_raw(raw)
-                self.assertSequenceEqual(
-                    JSONModel.objects.filter(pk=obj.pk, value__in=[value]),
-                    [obj],
-                )
+    def test_in_matches_number_outside_numeric_range(self):
+        obj = JSONModel.objects.create(value={"n": 1e300})
+        self.assertSequenceEqual(JSONModel.objects.filter(value__in=[{"n": 1e300}]), [obj])
 
-    @skipUnlessDBFeature("supports_native_json_type")
-    def test_in_does_not_match_different_document(self):
-        obj = self._create_raw('{ "a" : 1 }')
-        self.assertSequenceEqual(
-            JSONModel.objects.filter(pk=obj.pk, value__in=[{"a": 2}, {"b": 1}, [1]]),
-            [],
-        )
-
-    @skipUnlessDBFeature("supports_native_json_type")
-    def test_in_over_max_list_size_uses_normalized_params(self):
-        # More values than max_in_list_size go through the #Temp_params path.
-        obj = self._create_raw('{ "n" : 7 }')
-        values = [{"n": n} for n in range(connections["default"].ops.max_in_list_size() + 1)]
-        self.assertSequenceEqual(
-            JSONModel.objects.filter(pk=obj.pk, value__in=values),
-            [obj],
-        )
-
-    @skipUnlessDBFeature("supports_native_json_type")
-    def test_in_subquery_compares_stored_text(self):
-        obj = JSONModel.objects.create(value={"a": 1})
-        self.assertSequenceEqual(
-            JSONModel.objects.filter(
-                value__in=JSONModel.objects.filter(pk=obj.pk).values("value")
-            ),
-            [obj],
-        )
-
-    @skipUnlessDBFeature("supports_native_json_type")
-    def test_key_transform_in_unchanged(self):
-        obj = JSONModel.objects.create(value={"a": "b"})
-        self.assertSequenceEqual(
-            JSONModel.objects.filter(pk=obj.pk, value__a__in=["b"]),
-            [obj],
-        )
-
-    @skipUnlessDBFeature("supports_native_json_type")
-    def test_in_expression_rhs_normalizes_both_sides(self):
-        # An expression in the list makes Django wrap the rhs in ExpressionList
-        # and unwrap it on a copy of the lookup; both sides must still match.
-        obj = self._create_raw('{ "a" : 1 }')
-        tests = [
-            [Value({"a": 1}, output_field=JSONField())],
-            [F("value"), {"z": 0}],
-        ]
-        for values in tests:
-            with self.subTest(values=values):
-                self.assertSequenceEqual(
-                    JSONModel.objects.filter(pk=obj.pk, value__in=values),
-                    [obj],
-                )
-
-    @skipUnlessDBFeature("supports_native_json_type")
-    def test_in_is_case_sensitive_after_normalization(self):
-        # Normalization decodes \u0041 to A; the comparison must not then
-        # treat A and a as equal under a case-insensitive database collation.
-        obj = self._create_raw('{"x":"\\u0041"}')
-        self.assertSequenceEqual(
-            JSONModel.objects.filter(pk=obj.pk, value__in=[{"x": "A"}]),
-            [obj],
-        )
-        self.assertSequenceEqual(
-            JSONModel.objects.filter(pk=obj.pk, value__in=[{"x": "a"}]),
-            [],
-        )
-
-    @skipUnlessDBFeature("supports_native_json_type")
-    def test_in_long_documents_are_not_truncated(self):
-        # 3,990 characters puts the serialized parameter at 3,999 characters,
-        # right at the nvarchar(4000) boundary once wrapped in brackets.
-        for length in (3990, 4500):
-            with self.subTest(length=length):
-                text = "x" * length
-                obj = self._create_raw('{ "k" : "%s" }' % text)
-                self.assertSequenceEqual(
-                    JSONModel.objects.filter(pk=obj.pk, value__in=[{"k": text}]),
-                    [obj],
-                )
-
-    def test_in_without_json_type_keeps_text_comparison(self):
-        # Servers without the json type (SQL Server 2022 and older) must not
-        # see TRY_CAST(... AS json) in the generated SQL.
-        obj = JSONModel.objects.create(value={"a": 1})
-        features = connections["default"].features
-        with mock.patch.dict(features.__dict__, {"supports_native_json_type": False}):
-            with CaptureQueriesContext(connections["default"]) as captured:
-                result = list(JSONModel.objects.filter(pk=obj.pk, value__in=[{"a": 1}]))
-        self.assertEqual(result, [obj])
-        self.assertNotIn("AS json", captured[-1]["sql"])
+    def test_in_matches_document_at_maximum_nesting(self):
+        value = 1
+        for _ in range(128):
+            value = [value]
+        obj = JSONModel.objects.create(value=value)
+        self.assertSequenceEqual(JSONModel.objects.filter(value__in=[value]), [obj])
