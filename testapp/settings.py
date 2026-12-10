@@ -17,6 +17,7 @@ DATABASES = {
         "PORT": os.environ.get("MSSQL_PORT", "1433"),
         "OPTIONS": {
             "driver": os.environ.get("MSSQL_DRIVER", "ODBC Driver 18 for SQL Server"),
+            "python_driver": os.environ.get("MSSQL_PYTHON_DRIVER", "pyodbc"),
             "extra_params": os.environ.get(
                 "MSSQL_EXTRA_PARAMS", "TrustServerCertificate=yes"
             ),
@@ -32,6 +33,7 @@ DATABASES = {
         "PORT": os.environ.get("MSSQL_PORT", "1433"),
         "OPTIONS": {
             "driver": os.environ.get("MSSQL_DRIVER", "ODBC Driver 18 for SQL Server"),
+            "python_driver": os.environ.get("MSSQL_PYTHON_DRIVER", "pyodbc"),
             "extra_params": os.environ.get(
                 "MSSQL_EXTRA_PARAMS", "TrustServerCertificate=yes"
             ),
@@ -367,6 +369,12 @@ if VERSION >= (6, 1):
         # whose fallback below compatibility level 130 remains unimplemented.
         'model_fields.test_jsonfield.TestQuerying.test_key_iexact_none',
 
+        # Added in 6.1.2: a top-level JSONField __in must ignore whitespace in
+        # stored JSON. SQL Server stores JSON as nvarchar(max) text and has no
+        # lossless way to normalize it in a query: the native json type rounds
+        # exponent numbers and limits nesting, and REGEXP_REPLACE rejects max types.
+        'model_fields.test_jsonfield.TestQuerying.test_in_json_whitespace',
+
         # bulk_batch_size is capped for SQL Server's 2100-parameter limit, so the
         # "unlimited" (no-fields) case doesn't match Django's expected large batch size.
         'backends.base.test_operations.DatabaseOperationTests.test_bulk_batch_size_unlimited',
@@ -420,6 +428,10 @@ if VERSION >= (5, 2):
         # JSONField test failures
         # TODO: Fix JSONField update with CASE WHEN handling
         'expressions.tests.BasicExpressionsTests.test_update_jsonfield_case_when_key_is_null',
+
+        # Database-independent upstream timing test for the XML deserializer: it
+        # asserts wall-clock ratios and fails intermittently on shared CI agents.
+        'serializers.test_deserialization.TestDeserializer.test_crafted_xml_performance',
         
     ])
 

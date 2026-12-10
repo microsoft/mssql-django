@@ -1,6 +1,5 @@
 # Shared build/test steps for the Linux leg of the mssql-django PR-validation pipeline.
-# Included by azure-pipelines.yml from both the Linux_Core (every PR/CI run) and
-# Linux_Legacy (nightly/manual only) jobs so the step definitions stay in one place.
+# Included by azure-pipelines.yml from the Linux_Core and Linux_MssqlPython jobs.
 # The python.version and tox.env variables are supplied per leg by each job's matrix.
 
 steps:
@@ -45,8 +44,12 @@ steps:
     displayName: Install SQL Server
 
   - script: |
+      # Agent images run unattended-upgrades at boot, which can hold the dpkg
+      # lock for several minutes. Let apt wait for the lock instead of failing.
+      APT_GET="sudo ACCEPT_EULA=Y apt-get -o DPkg::Lock::Timeout=1200"
+
       curl -sSL -O https://packages.microsoft.com/config/ubuntu/$(grep VERSION_ID /etc/os-release | cut -d '"' -f 2)/packages-microsoft-prod.deb
-      sudo dpkg -i packages-microsoft-prod.deb
+      $APT_GET install -y ./packages-microsoft-prod.deb
       rm packages-microsoft-prod.deb
 
       # Add retry logic for handling dpkg lock
@@ -66,14 +69,14 @@ steps:
       # Add retry logic for installing package
       for i in {1..30}; do
         echo "Attempt $i of 30 to install ODBC driver..."
-        if sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18; then
+        if $APT_GET install -y msodbcsql18; then
           break
         fi
         echo "Waiting for dpkg lock to be released..."
         sleep 10
       done
       # Exit with a non-zero status if installation fails after all retries
-      if ! sudo ACCEPT_EULA=Y apt-get install -y msodbcsql18; then
+      if ! $APT_GET install -y msodbcsql18; then
         echo "Failed to install ODBC driver after 30 attempts. Exiting."
         exit 1
       fi
@@ -81,7 +84,7 @@ steps:
 
   - script: |
       # Install mssql-tools18 to get sqlcmd
-      sudo ACCEPT_EULA=Y apt-get install -y mssql-tools18
+      sudo ACCEPT_EULA=Y apt-get -o DPkg::Lock::Timeout=1200 install -y mssql-tools18
       
       # Wait for SQL Server authentication to be ready (retry loop)
       echo "Waiting for SQL Server authentication to be ready..."
@@ -121,7 +124,7 @@ steps:
       PYTHON_MINOR=$(python -c "import sys; print(sys.version_info.minor)")
       if [[ "$PYTHON_MINOR" -ge 12 ]]; then
         echo "Installing libmemcached-dev for Python 3.12+"
-        sudo apt-get install -y libmemcached-dev
+        sudo apt-get -o DPkg::Lock::Timeout=1200 install -y libmemcached-dev
       fi
     displayName: Install libmemcached for Python 3.12+
 

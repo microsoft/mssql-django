@@ -449,3 +449,27 @@ class TestJSONField(TestCase):
         # the same order clause is requested twice.
         select_sql = captured[-1]["sql"]
         self.assertEqual(select_sql.upper().count("TRY_CONVERT(FLOAT"), 1)
+
+
+@skipUnless(VERSION >= (3, 1), "JSONField not supported in Django versions < 3.1")
+class TestJSONFieldInLookup(TestCase):
+    # A top-level JSONField __in compares the stored JSON text exactly.
+    # Normalizing through the native json type broke these documents: it
+    # rounds exponent numbers, rejects ones outside numeric range, and an
+    # extra wrapping level pushes deep documents past its 128-level limit.
+    def test_in_keeps_exponent_numbers_distinct(self):
+        first = JSONModel.objects.create(value={"n": 1e-20})
+        second = JSONModel.objects.create(value={"n": 2e-20})
+        self.assertSequenceEqual(JSONModel.objects.filter(value__in=[{"n": 1e-20}]), [first])
+        self.assertSequenceEqual(JSONModel.objects.exclude(value__in=[{"n": 1e-20}]), [second])
+
+    def test_in_matches_number_outside_numeric_range(self):
+        obj = JSONModel.objects.create(value={"n": 1e300})
+        self.assertSequenceEqual(JSONModel.objects.filter(value__in=[{"n": 1e300}]), [obj])
+
+    def test_in_matches_document_at_maximum_nesting(self):
+        value = 1
+        for _ in range(128):
+            value = [value]
+        obj = JSONModel.objects.create(value=value)
+        self.assertSequenceEqual(JSONModel.objects.filter(value__in=[value]), [obj])
