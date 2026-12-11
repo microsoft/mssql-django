@@ -2,36 +2,315 @@
 # Licensed under the BSD license.
 
 import binascii
+import copy
 import datetime
+
 
 from collections import defaultdict
 
 from django.db.backends.base.schema import (
     BaseDatabaseSchemaEditor,
-    _is_relevant_relation,
     _related_non_m2m_objects,
     logger,
 )
 from django.db.backends.ddl_references import (
     Columns,
+    Expressions,
     IndexName,
     Statement as DjStatement,
     Table,
 )
 from django import VERSION as django_version
-from django.db.models import NOT_PROVIDED, Index, UniqueConstraint
+from django.core.exceptions import FieldDoesNotExist
+from django.db.models import F, NOT_PROVIDED, Index, UniqueConstraint
+from django.db.migrations.operations.fields import RenameField
+from django.db.migrations.operations.models import CreateModel
 from django.db.models.fields import AutoField, BigAutoField
 from django.db.models.fields.related import ForeignKey
+from django.db.models.sql import Query
 from django.db.models.sql.where import AND
 from django.db.transaction import TransactionManagementError
 from django.utils.encoding import force_str
+from django.db.migrations.state import ProjectState
 
-if django_version >= (4, 0):
-    from django.db.models.sql import Query
-    from django.db.backends.ddl_references import Expressions
+
+def _clone_index_with_replacements(index, replacements):
+    """Clone a structured Meta.indexes definition with renamed field references.
+
+    Deep-copies the index and rewrites its known field-referencing
+    attributes directly on the clone, rather than reconstructing through
+    index.deconstruct()'s constructor arguments: a custom Index subclass's
+    deconstruct() may omit fields/include/condition/positional expressions
+    from the constructor arguments it considers unaffected, so
+    unconditionally reinjecting them as kwargs raises TypeError - even for
+    an index that doesn't reference the renamed field at all, since every
+    index is cloned whenever a rename occurs. Attribute assignment has no
+    such contract and leaves any other subclass-specific state - and the
+    historical definition retained by a preserved project state - alone.
+    """
+    if not replacements:
+        return index
+    clone = copy.deepcopy(index)
+    clone.fields = [
+        ('-' if field_name.startswith('-') else '') + replacements.get(
+            field_name.lstrip('-'), field_name.lstrip('-')
+        )
+        for field_name in index.fields
+    ]
+    # create_sql() reads fields_orders, not fields, for key columns/ordering.
+    clone.fields_orders = [
+        (field_name.lstrip('-'), 'DESC' if field_name.startswith('-') else '')
+        for field_name in clone.fields
+    ]
+    if index.include:
+        clone.include = tuple(
+            replacements.get(field_name, field_name) for field_name in index.include
+        )
+    if index.condition:
+        _replace_condition_field_names(clone.condition, replacements)
+    if index.expressions:
+        clone.expressions = tuple(
+            _replace_expression_field_names(expression, replacements)
+            for expression in clone.expressions
+        )
+    return clone
+
+
+def _clone_constraint_with_replacements(constraint, replacements):
+    """Clone a structured Meta.constraints UniqueConstraint with renamed
+    field references.
+
+    Mirrors _clone_index_with_replacements(): rewrites known
+    field-referencing attributes on a deep-copied clone rather than
+    reconstructing through constraint.deconstruct()'s constructor
+    arguments, so a custom UniqueConstraint subclass whose deconstruct()
+    omits fields/include/condition/positional expressions from its
+    constructor arguments doesn't raise TypeError on every clone. Django
+    does not update Meta.constraints references on
+    ProjectState.rename_field() / RenameField.state_forwards(), so a
+    renamed field left in a preserved UniqueConstraint raises FieldError
+    when a later migration operation renders it.
+    """
+    if not replacements or not isinstance(constraint, UniqueConstraint):
+        return constraint
+    clone = copy.deepcopy(constraint)
+    clone.fields = tuple(
+        replacements.get(field_name, field_name)
+        for field_name in constraint.fields
+    )
+    if constraint.include:
+        clone.include = tuple(
+            replacements.get(field_name, field_name)
+            for field_name in constraint.include
+        )
+    if constraint.condition:
+        _replace_condition_field_names(clone.condition, replacements)
+    if constraint.expressions:
+        clone.expressions = tuple(
+            _replace_expression_field_names(expression, replacements)
+            for expression in clone.expressions
+        )
+    return clone
+
+
+def _split_field_lookup(name):
+    """Split a lookup/transform path into its root field name and suffix."""
+    return name.split('__', 1) if '__' in name else (name, '')
+
+
+def _resolve_pk_alias(model, field_name):
+    """Resolve the 'pk' query alias to the model's actual primary key field
+    name.
+
+    Django's Q()/F() lookups accept 'pk' as an alias for the primary key
+    (e.g. `Q(pk__gt=0)` in an Index/UniqueConstraint condition), but
+    `Options.get_field()` does not recognize it and raises
+    FieldDoesNotExist. Any reference-name resolution derived from a
+    condition must resolve this alias first.
+    """
+    return model._meta.pk.name if field_name == 'pk' else field_name
+
+
+def _field_rename_replacements(field, old_name, new_name):
+    """Build a Q()/F() condition replacement mapping for renaming a field
+    from `old_name` to `new_name`, covering both its logical name and its
+    physical attname (e.g. a ForeignKey's '<name>_id').
+
+    Django's Q()/F() lookups accept either form (`Q(parent_id__isnull=...)`
+    alongside `Q(parent__isnull=...)`), so a preserved index/constraint
+    condition referencing a renamed ForeignKey by attname must be rewritten
+    too, or it is left stale - still naming the pre-rename attname - once
+    the field's own name changes, and later resolves to FieldDoesNotExist
+    (or fails to be recognized as referencing the renamed field at all, so
+    it is never dropped before the rename and SQL Server rejects the
+    rename outright: "index '...' is dependent on column '...'").
+
+    Only ForeignKey/OneToOneField override Field.get_attname() to append
+    '_id' to the name; every other concrete field's attname equals its
+    name. `field` need not be bound to a model - a ModelState's cloned
+    Field instances have both .name and .attname unset until rendered into
+    a real model - only its concrete class is inspected, so this never
+    heuristically treats an unrelated field whose *name* happens to end in
+    '_id' as a relation.
+    """
+    replacements = {old_name: new_name}
+    if isinstance(field, ForeignKey):
+        replacements[old_name + '_id'] = new_name + '_id'
+    return replacements
+
+
+def _replace_condition_field_names(condition, replacements):
+    """Rewrite lookup roots and nested F() references in a copied Q tree.
+
+    Only field references are replaced; literal condition values are retained.
+    """
+    for index, child in enumerate(condition.children):
+        if hasattr(child, 'children'):
+            _replace_condition_field_names(child, replacements)
+        elif isinstance(child, tuple):
+            field_name, lookup = _split_field_lookup(child[0])
+            condition.children[index] = (
+                replacements.get(field_name, field_name) + ('__' + lookup if lookup else ''),
+                _replace_expression_field_names(child[1], replacements),
+            )
+        else:
+            condition.children[index] = _replace_expression_field_names(
+                child, replacements
+            )
+
+
+def _replace_expression_field_names(expression, replacements):
+    """Rewrite F() references in a copied condition expression tree.
+
+    Recurses into list/tuple RHS values (e.g. `a__in=(F('b'),)`) and strips
+    a lookup/transform suffix before replacing only the root of an F() path
+    (e.g. `F('a__year')` renaming `a`, not the literal string `'a__year'`).
+    """
+    if isinstance(expression, F):
+        root, suffix = _split_field_lookup(expression.name)
+        return F(replacements.get(root, root) + ('__' + suffix if suffix else ''))
+    if isinstance(expression, (list, tuple)):
+        return type(expression)(
+            _replace_expression_field_names(item, replacements)
+            for item in expression
+        )
+    if hasattr(expression, 'get_source_expressions'):
+        expression.set_source_expressions([
+            _replace_expression_field_names(source_expression, replacements)
+            for source_expression in expression.get_source_expressions()
+        ])
+    return expression
+
+
+def _replace_options_field_names(options, replacements):
+    """Rewrite renamed field references in a Meta options mapping's
+    structured indexes/constraints (shared by ModelState.options and a raw
+    migration operation's .options dict)."""
+    indexes = options.get('indexes')
+    if indexes is not None:
+        options['indexes'] = [
+            _clone_index_with_replacements(index, replacements)
+            for index in indexes
+        ]
+    constraints = options.get('constraints')
+    if constraints is not None:
+        options['constraints'] = [
+            _clone_constraint_with_replacements(constraint, replacements)
+            for constraint in constraints
+        ]
+
+
+def _replace_meta_index_field_names(model_state, replacements):
+    """Replace renamed field references in structured Meta.indexes/
+    .constraints state.
+
+    ModelState.clone() shallow-copies options, so _replace_options_field_names()
+    replaces each affected list rather than mutating it, to protect the
+    preserved state used by a migration operation.
+    """
+    _replace_options_field_names(model_state.options, replacements)
+
+
+def _rename_field_with_meta_indexes(self, app_label, model_name, old_name, new_name):
+    """Keep structured Meta.indexes state consistent with Django field renames.
+
+    Django's rename_field() updates fields but not ModelState.options['indexes'].
+    RenameField.database_forwards() is too late to make reconstructed state
+    durable, and mssql imports this module while initializing its backend before
+    MigrationExecutor builds state.
+    """
+    model_state = self.models[(app_label, model_name)]
+    if old_name in model_state.fields:
+        field = model_state.fields[old_name]
+        _replace_meta_index_field_names(
+            model_state, _field_rename_replacements(field, old_name, new_name)
+        )
+    return ProjectState._mssql_original_rename_field(
+        self, app_label, model_name, old_name, new_name
+    )
+
+
+def _rename_field_state_forwards_with_meta_indexes(self, app_label, state):
+    """Keep Django 3.2 Meta.indexes state consistent with field renames."""
+    model_state = state.models[(app_label, self.model_name_lower)]
+    if self.old_name in model_state.fields:
+        field = model_state.fields[self.old_name]
+        _replace_meta_index_field_names(
+            model_state,
+            _field_rename_replacements(field, self.old_name, self.new_name),
+        )
+    return RenameField._mssql_original_state_forwards(self, app_label, state)
+
+
+# The private sentinels prevent a module reload from stacking wrappers.
+if django_version >= (4, 0) and not hasattr(ProjectState, '_mssql_original_rename_field'):
+    ProjectState._mssql_original_rename_field = ProjectState.rename_field
+    ProjectState.rename_field = _rename_field_with_meta_indexes
+
+if (3, 2) <= django_version < (4, 0) and not hasattr(
+    RenameField, '_mssql_original_state_forwards'
+):
+    RenameField._mssql_original_state_forwards = RenameField.state_forwards
+    RenameField.state_forwards = _rename_field_state_forwards_with_meta_indexes
+
+
+def _create_model_reduce_with_meta_indexes(self, operation, app_label):
+    """Keep structured Meta.indexes/.constraints consistent when the
+    migration optimizer folds a RenameField into this CreateModel.
+
+    CreateModel.reduce() rewrites only unique_together/index_together when
+    absorbing a RenameField (see Django's migrations/operations/models.py);
+    an optimizer pass that performs this fold (e.g. squashmigrations, or
+    autodetector-side optimization within one makemigrations run) leaves a
+    structured Index/UniqueConstraint predicate referencing the pre-rename
+    field name.
+    """
+    result = CreateModel._mssql_original_reduce(self, operation, app_label)
+    if (
+        isinstance(operation, RenameField)
+        and self.name_lower == operation.model_name_lower
+        and isinstance(result, list)
+        and len(result) == 1
+        and isinstance(result[0], CreateModel)
+    ):
+        field = dict(result[0].fields).get(operation.new_name)
+        _replace_options_field_names(
+            result[0].options,
+            _field_rename_replacements(field, operation.old_name, operation.new_name),
+        )
+    return result
+
+
+if not hasattr(CreateModel, '_mssql_original_reduce'):
+    CreateModel._mssql_original_reduce = CreateModel.reduce
+    CreateModel.reduce = _create_model_reduce_with_meta_indexes
+
+
 # Import CompositePrimaryKey only if Django version is 5.2 or higher
-if django_version >= (5, 2):    
+if django_version >= (5, 2):
     from django.db.models.fields.composite import CompositePrimaryKey
+
+
 class Statement(DjStatement):
     def __hash__(self):
         return hash((self.template, str(self.parts['name'])))
@@ -39,13 +318,46 @@ class Statement(DjStatement):
     def __eq__(self, other):
         return self.template == other.template and str(self.parts['name']) == str(other.parts['name'])
 
-    def rename_column_references(self, table, old_column, new_column):
-        for part in self.parts.values():
-            if hasattr(part, 'rename_column_references'):
-                part.rename_column_references(table, old_column, new_column)
-            condition = self.parts['condition']
-            if condition:
-                self.parts['condition'] = condition.replace(f'[{old_column}]', f'[{new_column}]')
+
+class ExplicitIndexName(Table):
+    """Reference an explicitly named index in deferred schema SQL.
+
+    Renders its fixed name and keeps Table's references_index() and table
+    renames, but is not an IndexName, so it is never mistaken for a generated
+    index name on the same table and columns.
+    """
+
+    def __init__(self, table, name, quote_name):
+        super().__init__(table, quote_name)
+        self.name = name
+
+    def __str__(self):
+        return self.quote_name(self.name)
+
+
+class NullableColumns(Columns):
+    """Reference nullable unique-index columns in deferred schema SQL."""
+
+    def __str__(self):
+        return ' WHERE ' + ' AND '.join(
+            '%s IS NOT NULL' % self.quote_name(column) for column in self.columns
+        )
+
+class IndexCondition(Expressions):
+    """Reference any filtered-index predicate in deferred schema SQL."""
+
+    def __init__(self, model, condition, schema_editor):
+        query = Query(model=model, alias_cols=False)
+        where = query.build_where(condition)
+        compiler = query.get_compiler(connection=schema_editor.connection)
+        super().__init__(
+            model._meta.db_table, where, compiler, schema_editor.quote_value
+        )
+
+    def __str__(self):
+        return ' WHERE ' + super().__str__()
+
+
 
 
 class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
@@ -101,12 +413,12 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             WHERE ep.major_id = OBJECT_ID('%(table)s')
             AND ep.name = 'MS_Description'
             AND ep.minor_id = 0)
-                        EXECUTE sp_addextendedproperty 
-                        @name = 'MS_Description', @value = %(comment)s, 
+                        EXECUTE sp_addextendedproperty
+                        @name = 'MS_Description', @value = %(comment)s,
                         @level0type = 'SCHEMA', @level0name = 'dbo',
                         @level1type = 'TABLE', @level1name = %(table)s
             ELSE
-                        EXECUTE sp_updateextendedproperty 
+                        EXECUTE sp_updateextendedproperty
                         @name = 'MS_Description', @value = %(comment)s,
                         @level0type = 'SCHEMA', @level0name = 'dbo',
                         @level1type = 'TABLE', @level1name = %(table)s
@@ -115,16 +427,16 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         IF NOT EXISTS (SELECT NULL FROM sys.extended_properties ep
             WHERE ep.major_id = OBJECT_ID('%(table)s')
             AND ep.name = 'MS_Description'
-            AND ep.minor_id = (SELECT column_id FROM sys.columns 
+            AND ep.minor_id = (SELECT column_id FROM sys.columns
                             WHERE name = '%(column)s'
                             AND object_id = OBJECT_ID('%(table)s')))
-                EXECUTE sp_addextendedproperty 
-                @name = 'MS_Description', @value = %(comment)s, 
+                EXECUTE sp_addextendedproperty
+                @name = 'MS_Description', @value = %(comment)s,
                 @level0type = 'SCHEMA', @level0name = 'dbo',
                 @level1type = 'TABLE', @level1name = %(table)s,
                 @level2type = 'COLUMN', @level2name = %(column)s
             ELSE
-                EXECUTE sp_updateextendedproperty 
+                EXECUTE sp_updateextendedproperty
                 @name = 'MS_Description', @value = %(comment)s,
                 @level0type = 'SCHEMA', @level0name = 'dbo',
                 @level1type = 'TABLE', @level1name = %(table)s,
@@ -173,7 +485,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 'default': default,
             },
             params,
-        )    
+        )
 
     def _alter_column_database_default_sql(
         self, model, old_field, new_field, drop=False
@@ -290,6 +602,18 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 sql = self._create_unique_sql(model, columns, condition=condition)
                 self.execute(sql)
 
+    def _create_deferred_meta_index_sql(self, model, index):
+        uses_default_create_sql = index.__class__.create_sql is Index.create_sql
+        if index.condition is None or not uses_default_create_sql:
+            return index.create_sql(model, self)
+        condition = index.condition
+        index = index.clone()
+        index.condition = None
+        statement = index.create_sql(model, self)
+        if statement is not None:
+            statement.parts['condition'] = IndexCondition(model, condition, self)
+        return statement
+
     def _model_indexes_sql(self, model):
         """
         Return a list of all index SQL statements (field indexes,
@@ -330,9 +654,13 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 not index.contains_expressions or
                 self.connection.features.supports_expression_indexes
             ):
-                output.append(index.create_sql(model, self))
+                sql = self._create_deferred_meta_index_sql(model, index)
+                if sql:
+                    output.append(sql)
             else:
-                output.append(index.create_sql(model, self))
+                sql = self._create_deferred_meta_index_sql(model, index)
+                if sql:
+                    output.append(sql)
         return output
 
     def _db_table_constraint_names(self, db_table, column_names=None, column_match_any=False,
@@ -402,6 +730,63 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             params = ()
         return f"GENERATED ALWAYS AS ({expression_sql}) {persistency_sql}", params
 
+    def _field_needs_unique_null_index(self, field):
+        """A nullable unique field is enforced by a filtered unique INDEX
+        (sql_create_unique_null), not a UNIQUE CONSTRAINT."""
+        return (
+            self.connection.features.supports_nullable_unique_constraints and
+            not field.many_to_many and field.null and field.unique
+        )
+
+    def _statement_already_queued(self, statement, post_actions):
+        """Whether an equivalent CREATE of `statement` (same template, table,
+        columns, predicate and INCLUDE list) is already queued in
+        self.deferred_sql or post_actions/other_actions.
+
+        Deliberately avoids str()-comparing whole not-yet-executed Statements:
+        a Statement's IndexName part memoizes its generated name on first
+        __str__ and never recomputes it. If some other str() call (e.g. this
+        same check, run earlier for a different field) froze that name before
+        a later RenameField updated the Statement's column reference in place,
+        string comparison would see a stale name and wrongly conclude the
+        pending statement is unrelated - creating a duplicate index here that
+        collides with the stale one once self.deferred_sql is flushed.
+        The Statement's Columns part holds the live (possibly renamed) table
+        and column list; only the name-free predicate and INCLUDE parts are
+        rendered, so a queued conditional index on the same columns is not
+        mistaken for an unconditional one. Names are compared by identity
+        (a generated IndexName's live table, columns and suffix, or an explicit
+        name's text) so an identically defined but differently named
+        constraint does not stand in for this index either.
+        """
+        target = statement.parts['columns']
+
+        def rendered(sql, part):
+            return str(sql.parts.get(part) or '')
+
+        def name_identity(sql):
+            name = sql.parts.get('name')
+            if isinstance(name, IndexName):
+                return (name.table, list(name.columns), name.suffix)
+            return str(name)
+
+        def equivalent(sql):
+            if not isinstance(sql, DjStatement) or sql.template != statement.template:
+                return False
+            columns = sql.parts.get('columns')
+            return (
+                getattr(columns, 'columns', None) == target.columns
+                and columns.references_table(target.table)
+                and name_identity(sql) == name_identity(statement)
+                and rendered(sql, 'condition') == rendered(statement, 'condition')
+                and rendered(sql, 'include') == rendered(statement, 'include')
+            )
+
+        return (
+            any(equivalent(sql) for sql in self.deferred_sql)
+            or any(equivalent(action[0]) for action in post_actions)
+        )
+
     def _alter_field(self, model, old_field, new_field, old_type, new_type,
                      old_db_params, new_db_params, strict=False):
         """Actually perform a "physical" (non-ManyToMany) field update."""
@@ -422,16 +807,8 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         #
         #
         # KNOWN BUGS/LIMITATIONS:
-        #   1. Rename + alter in same migration: When a field is renamed (via RenameField)
-        #      AND has a type or nullability change (via AlterField) in the same migration,
-        #      indexes from Meta.indexes are not restored. The _delete_indexes() method
-        #      fails with FieldDoesNotExist because it looks up the index field by the
-        #      old field name, but RenameField has already updated the model state.
-        #      Tests (marked @expectedFailure):
-        #        - test_index_from_meta_indexes_retained_after_rename_and_type_change
-        #        - test_index_from_meta_indexes_retained_after_rename_and_nullability_change
-        #
-        #   2. unique_together + unique=True: When a field has BOTH unique=True AND
+
+        #   1. unique_together + unique=True: When a field has BOTH unique=True AND
         #      participates in unique_together, only the single-field unique constraint
         #      is restored after field alteration. The unique_together constraint is NOT
         #      restored because the restoration code is in an 'else' block that only
@@ -455,15 +832,27 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         if (old_is_auto and not new_is_auto) or (not old_is_auto and new_is_auto):
             raise NotImplementedError("the backend doesn't support altering from %s to %s." %
                 (old_field.get_internal_type(), new_field.get_internal_type()))
+        meta_model = getattr(new_field, 'model', model)
+
+
+        meta_index_replacements = self._get_meta_index_replacements(model)
+        # Names actually dropped by _delete_indexes() below, as opposed to an
+        # index merely not yet created (e.g. still queued in deferred_sql
+        # from a CreateModel(options={'indexes': [...]}) in the same
+        # migration) - _restore_missing_meta_indexes() and
+        # _restore_dropped_meta_constraints() must only recreate the
+        # former, or they race the still-pending deferred CREATE INDEX and
+        # collide with it once the schema editor context exits.
+        dropped_index_names = set()
 
         # Drop any FK constraints, we'll remake them later
         fks_dropped = set()
         if (
-            old_field.remote_field 
-            and old_field.db_constraint 
-            and (django_version < (4,2) 
-                or 
-                (django_version >= (4, 2) 
+            old_field.remote_field
+            and old_field.db_constraint
+            and (django_version < (4,2)
+                or
+                (django_version >= (4, 2)
                 and self._field_should_be_altered(
                     old_field,
                     new_field,
@@ -476,7 +865,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 not hasattr(new_field, "db_constraint")
                 or not new_field.db_constraint
             ):
-                if(django_version < (4, 2) 
+                if(django_version < (4, 2)
                    or (
                        not isinstance(new_field, ForeignKey)
                        or type(new_field.db_comment) == type(None)
@@ -508,6 +897,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 (old_field.unique and new_field.unique)
             ) and old_type != new_type
         )
+        related_fk_statements = []
         if drop_foreign_keys:
             # '_meta.related_field' also contains M2M reverse fields, these
             # will be filtered out
@@ -516,13 +906,19 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                     new_rel.related_model, [new_rel.field.column], foreign_key=True
                 )
                 for fk_name in rel_fk_names:
+                    if new_rel.field.db_constraint:
+                        statement = self._create_fk_sql(new_rel.related_model, new_rel.field, "_fk")
+                        statement.parts['name'] = self.quote_name(fk_name)
+                        related_fk_statements.append(statement)
                     self.execute(self._delete_constraint_sql(self.sql_delete_fk, new_rel.related_model, fk_name))
+
         # If working with an AutoField or BigAutoField drop all indexes on the related table
         # This is needed when doing ALTER column statements on IDENTITY fields
         # https://stackoverflow.com/questions/33429775/sql-server-alter-table-alter-column-giving-set-option-error
         for t in (AutoField, BigAutoField):
             if isinstance(old_field, t) or isinstance(new_field, t):
                 index_names = self._constraint_names(model, index=True)
+                dropped_index_names.update(index_names)
                 for index_name in index_names:
                     self.execute(
                         self._delete_constraint_sql(self.sql_delete_index, model, index_name)
@@ -573,10 +969,34 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         # Have they renamed the column?
         if old_field.column != new_field.column:
             sql_restore_index = ''
+            # Identify Meta.constraints (UniqueConstraint) referencing the
+            # renamed field before the generic unique-index drop below runs,
+            # so the structured restoration further down - which alone knows
+            # about INCLUDE columns and preserves them via
+            # _clone_constraint_with_replacements() - has exclusive
+            # responsibility for dropping and recreating them. Left to the
+            # generic path (which rebuilds from an unfiltered
+            # sys.index_columns listing that doesn't distinguish key from
+            # INCLUDE columns), a covering constraint's INCLUDE column would
+            # be silently promoted into the unique key.
+            meta_constraint_names_to_protect = set()
+            for constraint in model._meta.constraints:
+                if not isinstance(constraint, UniqueConstraint):
+                    continue
+                condition_field_names = {
+                    _resolve_pk_alias(model, name)
+                    for name in self._get_condition_field_names(constraint.condition)
+                }
+                if (
+                    old_field.name in list(constraint.fields) + list(constraint.include)
+                    or old_field.name in condition_field_names
+                    or old_field.attname in condition_field_names
+                ):
+                    meta_constraint_names_to_protect.add(constraint.name)
             # Drop any unique indexes which include the column to be renamed
             index_names = self._db_table_constraint_names(
                 db_table=model._meta.db_table, column_names=[old_field.column], column_match_any=True,
-                index=True, unique=True,
+                index=True, unique=True, exclude=meta_constraint_names_to_protect,
             )
             for index_name in index_names:
                 # Before dropping figure out how to recreate it afterwards
@@ -597,14 +1017,79 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                     index_name, model._meta.db_table, columns_to_recreate_index, filter_definition)
                 self.execute(self._db_table_delete_constraint_sql(
                     self.sql_delete_index, model._meta.db_table, index_name))
+
+            meta_indexes_to_restore = []
+            existing_index_names = set(
+                self._db_table_constraint_names(model._meta.db_table, index=True)
+            )
+            for index in model._meta.indexes:
+                if index.name not in existing_index_names:
+                    continue
+                base_replacements = meta_index_replacements.get(index.name, {})
+                condition_field_names = {
+                    _resolve_pk_alias(model, name)
+                    for name in self._get_condition_field_names(index.condition)
+                }
+                if (
+                    old_field.name not in condition_field_names
+                    and old_field.attname not in condition_field_names
+                ):
+                    continue
+                replacements = {
+                    **base_replacements,
+                    **_field_rename_replacements(old_field, old_field.name, new_field.name),
+                }
+                restored_index = _clone_index_with_replacements(index, replacements)
+                statement = restored_index.create_sql(meta_model, self)
+                if statement:
+                    meta_indexes_to_restore.append(statement)
+                    self.execute(
+                        self._delete_constraint_sql(
+                            self.sql_delete_index, model, index.name
+                        )
+                    )
+
+            # A UniqueConstraint (Meta.constraints) whose fields/include/
+            # condition reference the renamed field is protected from the
+            # generic unique-index drop above (see
+            # meta_constraint_names_to_protect), so it is still physically
+            # present here; recreate it through create_sql() - which
+            # preserves INCLUDE columns, unlike the generic path's raw
+            # sys.index_columns-based rebuild - rather than leaving it for
+            # the generic path to (incorrectly) handle.
+            meta_constraints_to_restore = []
+            for constraint in model._meta.constraints:
+                if (
+                    not isinstance(constraint, UniqueConstraint)
+                    or constraint.name not in meta_constraint_names_to_protect
+                    or constraint.name not in existing_index_names
+                ):
+                    continue
+                restored_constraint = _clone_constraint_with_replacements(
+                    constraint, _field_rename_replacements(old_field, old_field.name, new_field.name)
+                )
+                statement = restored_constraint.create_sql(meta_model, self)
+                if statement:
+                    meta_constraints_to_restore.append(statement)
+                    self.execute(
+                        self._delete_constraint_sql(
+                            self.sql_delete_index, model, constraint.name
+                        )
+                    )
             self.execute(self._rename_field_sql(model._meta.db_table, old_field, new_field, new_type))
             # Restore index(es) now the column has been renamed
             if sql_restore_index:
                 self.execute(sql_restore_index.replace(f'[{old_field.column}]', f'[{new_field.column}]'))
-            # Rename all references to the renamed column.
+            for statement in meta_indexes_to_restore:
+                self.execute(statement)
+            for statement in meta_constraints_to_restore:
+                self.execute(statement)
+            # Rename all deferred references to the renamed column.
             for sql in self.deferred_sql:
                 if isinstance(sql, DjStatement):
-                    sql.rename_column_references(model._meta.db_table, old_field.column, new_field.column)
+                    sql.rename_column_references(
+                        model._meta.db_table, old_field.column, new_field.column
+                    )
 
         # ===============================================================================
         # 2. Column alter preparation
@@ -638,7 +1123,11 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             # Drop unique constraint, SQL Server requires explicit deletion
             self._delete_unique_constraints(model, old_field, new_field, strict)
             # Drop indexes, SQL Server requires explicit deletion
-            self._delete_indexes(model, old_field, new_field)
+            dropped_index_names.update(self._delete_indexes(
+                meta_model, old_field, new_field,
+                meta_index_replacements=meta_index_replacements,
+            ))
+
         # db_default change?
         if django_version >= (5,0):
             if new_field.db_default is not NOT_PROVIDED:
@@ -690,7 +1179,11 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 # Drop unique constraint, SQL Server requires explicit deletion
                 self._delete_unique_constraints(model, old_field, new_field, strict)
                 # Drop indexes, SQL Server requires explicit deletion
-                self._delete_indexes(model, old_field, new_field)
+                dropped_index_names.update(self._delete_indexes(
+                    meta_model, old_field, new_field,
+                    meta_index_replacements=meta_index_replacements,
+                ))
+
 
         # ================================================================================
         # 3. Column alteration
@@ -752,8 +1245,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             self._delete_primary_key(model, strict)
         # Added a unique?
         if self._unique_should_be_added(old_field, new_field):
-            if (self.connection.features.supports_nullable_unique_constraints and
-                    not new_field.many_to_many and new_field.null):
+            if self._field_needs_unique_null_index(new_field):
 
                 self.execute(
                     self._create_index_sql(
@@ -785,8 +1277,8 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         #   - Only if type changed OR nullability changed
         #   - Only if column was NOT renamed (rename is handled separately)
         # Test:
-        #   - test_index_from_meta_indexes_retained_after_rename_and_type_change (@expectedFailure)
-        #   - test_index_from_meta_indexes_retained_after_rename_and_nullability_change (@expectedFailure)
+        #   - test_index_from_meta_indexes_retained_after_rename_and_type_change
+        #   - test_index_from_meta_indexes_retained_after_rename_and_nullability_change
         #
 
         # Restore indexes & unique constraints deleted above, SQL Server requires explicit restoration
@@ -896,6 +1388,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             # --------------------------------------------------------------------------------
             index_columns = []
             indexes_to_restore = []
+            unique_null_index_fields = []
 
             # Detect if this is an AutoField/BigAutoField type change
             is_autofield_change = (
@@ -907,10 +1400,14 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             # Collect db_index=True indexes
             # ------------------------------------------------------------------------------------
             if is_autofield_change:
-                # AutoField changes drop ALL indexes - restore ALL db_index=True fields
-                for field in model._meta.fields:
-                    if field.db_index:
+                # AutoField changes drop ALL indexes - restore ALL db_index=True fields.
+                # Nullable unique fields are enforced by a filtered unique index (not a
+                # db_index, not a CONSTRAINT); collect them separately and restore below.
+                for field in model._meta.local_fields:
+                    if self._field_should_be_indexed(model, field):
                         index_columns.append([field])
+                    elif self._field_needs_unique_null_index(field):
+                        unique_null_index_fields.append(field)
             elif old_field.db_index and new_field.db_index:
                 index_columns.append([old_field])
 
@@ -941,6 +1438,17 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                             ):
                         self.execute(create_index_sql_statement)
 
+            # Restore nullable unique fields' filtered unique indexes (sql_create_unique_null),
+            # collected above alongside index_columns since they are also dropped by the
+            # blanket index drop on AutoField/BigAutoField changes but are neither a
+            # db_index nor a CONSTRAINT.
+            for field in unique_null_index_fields:
+                statement = self._create_index_sql(
+                    model, [field], sql=self.sql_create_unique_null, suffix="_uniq"
+                )
+                if not self._statement_already_queued(statement, post_actions):
+                    self.execute(statement)
+
             # --------------------------------------------------------------------------------
             # Collect indexes defined in Meta.indexes
             # --------------------------------------------------------------------------------
@@ -949,37 +1457,55 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             # For AutoField changes, restore ALL Meta.indexes.
             # For other changes, only restore indexes involving the altered field.
             # --------------------------------------------------------------------------------
-            for index in model._meta.indexes:
-                # Get the field objects for this index
-                index_fields = [model._meta.get_field(field_name) for field_name, _ in index.fields_orders]
-                index_columns_list = [field.column for field in index_fields]
+            for index in meta_model._meta.indexes:
+                if index.name not in meta_index_replacements:
+                    continue
+                replacements = meta_index_replacements.get(index.name, {})
+                reference_names = [
+                    field_name for field_name, _ in index.fields_orders
+                ] + list(index.include) + self._get_condition_field_names(index.condition)
+                fields = []
+                for field_name in reference_names:
+                    try:
+                        fields.append(
+                            meta_model._meta.get_field(
+                                _resolve_pk_alias(meta_model, replacements.get(field_name, field_name))
+                            )
+                        )
+                    except FieldDoesNotExist as exc:
+                        raise FieldDoesNotExist(
+                            "Meta index '%s' references unresolved field '%s'." % (
+                                index.name, field_name
+                            )
+                        ) from exc
+                index_fields = fields[:len(index.fields_orders)]
+                included_fields = fields[
+                    len(index.fields_orders):len(index.fields_orders) + len(index.include)
+                ]
+                condition_fields = fields[len(index.fields_orders) + len(index.include):]
 
-                # Restore if: AutoField change (all indexes dropped) OR field is in this index
-                if is_autofield_change or old_field.column in index_columns_list:
-                    indexes_to_restore.append(index)  # Store the Index object, not field list
+                index_columns_list = [
+                    field.column for field in index_fields + included_fields + condition_fields
+                ]
+                if is_autofield_change or old_field.column in index_columns_list or new_field.column in index_columns_list:
+                    indexes_to_restore.append((index, replacements))
 
-            # --------------------------------------------------------------------------------
-            # Execute restoration: Meta.indexes
-            # --------------------------------------------------------------------------------
-            # Restore Index objects using index.create_sql() to preserve explicit names
-            # and attributes.
-            #
-            # Deduplication: Skip if already in deferred_sql or post_actions
-            # (which contains other_actions from _alter_column_type_sql).
-            # This prevents duplicate index creation if the same index
-            # was already scheduled elsewhere.
-            # --------------------------------------------------------------------------------
-            for index in indexes_to_restore:
-                create_index_sql_statement = index.create_sql(model, self)
+            # Restore Index objects using index.create_sql() to preserve explicit
+            # names and attributes. Stale references are repaired only when the
+            # existing physical index supplied an unambiguous replacement.
+            for index, replacements in indexes_to_restore:
+                restored_index = _clone_index_with_replacements(index, replacements)
+                create_index_sql_statement = restored_index.create_sql(meta_model, self)
                 if create_index_sql_statement and (str(create_index_sql_statement)
                         not in [str(sql) for sql in self.deferred_sql] + [str(statement[0]) for statement in post_actions]
                         ):
                     self.execute(create_index_sql_statement)
 
+
         # Type alteration on primary key? Then we need to alter the column
         # referring to us.
         rels_to_update = []
-        if old_field.primary_key and new_field.primary_key and old_type != new_type:
+        if drop_foreign_keys:
             rels_to_update.extend(_related_non_m2m_objects(old_field, new_field))
         # Changed to become primary key?
         if self._field_became_primary_key(old_field, new_field):
@@ -999,6 +1525,8 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         for old_rel, new_rel in rels_to_update:
             rel_db_params = new_rel.field.db_parameters(connection=self.connection)
             rel_type = rel_db_params['type']
+            related_table = old_rel.related_model._meta.db_table
+            related_column = old_rel.field.column
             if django_version >= (4, 2):
                 fragment, other_actions = self._alter_column_type_sql(
                     new_rel.related_model, old_rel.field, new_rel.field, rel_type, old_collation=None, new_collation=None
@@ -1007,11 +1535,73 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 fragment, other_actions = self._alter_column_type_sql(
                     new_rel.related_model, old_rel.field, new_rel.field, rel_type
                 )
+            # Drop a PRIMARY KEY or UNIQUE CONSTRAINT tied to the related column first
+            # SQL Server refuses to alter a column that such a constraint still
+            # references, and neither constraint kind is picked up by the index=True
+            # lookup below (see mssql/introspection.get_constraints) - both are
+            # CONSTRAINT-backed, not INDEX-backed, so their `index` flag is False.
+            with self.connection.cursor() as cursor:
+                related_constraints = self.connection.introspection.get_constraints(
+                    cursor, related_table
+                )
+            related_column_identifier = self.connection.introspection.identifier_converter(
+                related_column
+            )
+            # The catalog FK join can repeat key columns; deduplicate without
+            # losing the ordinal order of a composite key.
+            related_pk_constraints = {
+                name: list(dict.fromkeys(info['columns']))
+                for name, info in related_constraints.items()
+                if info['primary_key'] and related_column_identifier in info['columns']
+            }
+            related_unique_constraints = {
+                name: list(dict.fromkeys(info['columns']))
+                for name, info in related_constraints.items()
+                if info['unique_constraint'] and related_column_identifier in info['columns']
+            }
+            if len(related_pk_constraints) > 1:
+                raise ValueError(
+                    "Found multiple primary key constraints on column %r of table %r; "
+                    "expected at most one." % (related_column, related_table)
+                )
+
+            # Resolve every restoration statement before dropping constraints.
+            related_pk_statements = [
+                self.sql_create_pk % {
+                    "table": self.quote_name(related_table),
+                    "name": self.quote_name(name),
+                    "columns": ', '.join(self.quote_name(column) for column in columns),
+                }
+                for name, columns in related_pk_constraints.items()
+            ]
+            related_unique_statements = []
+            related_fields_by_column = {
+                field.column: field for field in new_rel.related_model._meta.fields
+            }
+            for name, columns in related_unique_constraints.items():
+                fields = []
+                for column in columns:
+                    try:
+                        fields.append(related_fields_by_column[column])
+                    except KeyError as exc:
+                        raise FieldDoesNotExist(
+                            "Related unique constraint '%s' references unresolved column '%s'."
+                            % (name, column)
+                        ) from exc
+                related_unique_statements.append(
+                    self._create_unique_sql(new_rel.related_model, fields, name=name)
+                )
+            for name in related_pk_constraints:
+                self.execute(self._db_table_delete_constraint_sql(
+                    self.sql_delete_pk, related_table, name))
+            for name in related_unique_constraints:
+                self.execute(self._db_table_delete_constraint_sql(
+                    self.sql_delete_unique, related_table, name))
             # Drop related_model indexes, so it can be altered
-            index_names = self._db_table_constraint_names(old_rel.related_model._meta.db_table, index=True)
+            index_names = self._db_table_constraint_names(related_table, index=True)
             for index_name in index_names:
                 self.execute(self._db_table_delete_constraint_sql(
-                    self.sql_delete_index, old_rel.related_model._meta.db_table, index_name))
+                    self.sql_delete_index, related_table, index_name))
             self.execute(
                 self.sql_alter_column % {
                     "table": self.quote_name(new_rel.related_model._meta.db_table),
@@ -1021,13 +1611,28 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             )
             for sql, params in other_actions:
                 self.execute(sql, params)
-            # Restore related_model indexes
-            for field in new_rel.related_model._meta.fields:
-                if field.db_index:
-                    self.execute(
-                        self._create_index_sql(new_rel.related_model, [field])
+            # Restore original names and complete ordered keys before field indexes.
+            for statement in related_pk_statements:
+                self.execute(statement)
+            for statement in related_unique_statements:
+                self.execute(statement)
+            # Restore related_model indexes: NOT NULL unique fields via the PK/UNIQUE
+            # constraint blocks above; nullable-unique fields via a filtered index below.
+            for field in new_rel.related_model._meta.local_fields:
+                if self._field_should_be_indexed(new_rel.related_model, field):
+                    statement = self._create_index_sql(new_rel.related_model, [field])
+                    if not self._statement_already_queued(statement, other_actions):
+                        self.execute(statement)
+                elif self._field_needs_unique_null_index(field):
+                    statement = self._create_index_sql(
+                        new_rel.related_model, [field],
+                        sql=self.sql_create_unique_null, suffix="_uniq",
                     )
-            # Restore unique_together clauses
+                    if not self._statement_already_queued(statement, other_actions):
+                        self.execute(statement)
+            # Restore unique_together clauses. A legacy constraint-backed one holding the
+            # related column was already recreated above under the same generated name.
+            restored_unique_names = {self.quote_name(name) for name in related_unique_constraints}
             for field_names in new_rel.related_model._meta.unique_together:
                 columns = [new_rel.related_model._meta.get_field(field).column for field in field_names]
                 fields = [new_rel.related_model._meta.get_field(field) for field in field_names]
@@ -1035,23 +1640,35 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 # We need to pass fields instead of columns when using >= Django 4.0 because
                 # of a backwards incompatible change to _create_unique_sql
                 if django_version >= (4, 0):
-                    self.execute(
-                        self._create_unique_sql(new_rel.related_model, fields, condition=condition)
+                    statement = self._create_unique_sql(
+                        new_rel.related_model, fields, condition=condition
                     )
+                    if (
+                        str(statement.parts['name']) not in restored_unique_names
+                        and not self._statement_already_queued(statement, other_actions)
+                    ):
+                        self.execute(statement)
                 else:
                     self.execute(
                         self._create_unique_sql(new_rel.related_model, columns, condition=condition)
                     )
+            # The wholesale drop above also removes index-backed Meta.indexes/constraints.
+            dropped_related_indexes = set(index_names)
+            self._restore_missing_meta_indexes(
+                new_rel.related_model, old_rel.field, new_rel.field, dropped_related_indexes
+            )
+            self._restore_dropped_meta_constraints(
+                new_rel.related_model, old_rel.field, new_rel.field, dropped_related_indexes
+            )
         # Does it have a foreign key?
         if (new_field.remote_field and
                 (fks_dropped or not old_field.remote_field or not old_field.db_constraint) and
                 new_field.db_constraint):
             self.execute(self._create_fk_sql(model, new_field, "_fk_%(to_table)s_%(to_column)s"))
-        # Rebuild FKs that pointed to us if we previously had to drop them
-        if drop_foreign_keys:
-            for rel in new_field.model._meta.related_objects:
-                if _is_relevant_relation(rel, new_field) and rel.field.db_constraint:
-                    self.execute(self._create_fk_sql(rel.related_model, rel.field, "_fk"))
+        # Restore only catalog-found FKs dropped above, retaining their names.
+        # Not-yet-created FKs remain in deferred_sql until the editor exits.
+        for statement in related_fk_statements:
+            self.execute(statement)
         # Does it have check constraints we need to add?
         if (old_db_params['check'] != new_db_params['check'] and new_db_params['check']) or (
             # SQL Server requires explicit creation after altering column type with the same constraint
@@ -1078,55 +1695,341 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             }
             self.execute(sql, params)
 
+        # A combined column rename with a type/nullability change drops a plain
+        # Meta.indexes entry via _delete_indexes() above without recreating it,
+        # because the "column alteration cleanup" restoration block is skipped
+        # whenever the column was renamed (see comment there).
+        if old_field.column != new_field.column:
+            self._restore_missing_meta_indexes(
+                meta_model, old_field, new_field, dropped_index_names
+            )
+
+        # A Meta.constraints UniqueConstraint that is physically backed by an
+        # index (e.g. filtered by `condition`) can be dropped by
+        # _delete_indexes() on any alter path - type change, nullability
+        # change, or the AutoField/BigAutoField wholesale drop - not only
+        # when the altered column is itself renamed. Restore it on every
+        # path that can drop it.
+        self._restore_dropped_meta_constraints(
+            meta_model, old_field, new_field, dropped_index_names
+        )
+
         # Reset connection if required
         if self.connection.features.connection_persists_old_columns:
             self.connection.close()
 
-    def _delete_indexes(self, model, old_field, new_field):
+    def _get_all_index_metadata(self, model):
+        """Return key and INCLUDE columns for every physical index on the
+        table, keyed by index name.
+        """
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT i.name, ic.is_included_column, c.name
+                FROM sys.indexes AS i
+                INNER JOIN sys.index_columns AS ic
+                    ON i.object_id = ic.object_id AND i.index_id = ic.index_id
+                INNER JOIN sys.columns AS c
+                    ON ic.object_id = c.object_id AND ic.column_id = c.column_id
+                WHERE i.object_id = OBJECT_ID(%s)
+                ORDER BY i.name, ic.key_ordinal, ic.index_column_id
+                """,
+                [model._meta.db_table],
+            )
+            rows = cursor.fetchall()
+        metadata_by_index = defaultdict(list)
+        for index_name, is_included, column_name in rows:
+            metadata_by_index[index_name].append((is_included, column_name))
+        return metadata_by_index
+
+    def _get_expression_field_names(self, expression):
+        """Return field names referenced recursively by an expression tree."""
+        if isinstance(expression, F):
+            return [expression.name.split('__', 1)[0]]
+        if isinstance(expression, (list, tuple)):
+            return [
+                field_name
+                for item in expression
+                for field_name in self._get_expression_field_names(item)
+            ]
+        if hasattr(expression, 'get_source_expressions'):
+            return [
+                field_name
+                for source_expression in expression.get_source_expressions()
+                for field_name in self._get_expression_field_names(source_expression)
+            ]
+        return []
+
+    def _get_condition_field_names(self, condition):
+        """Return lookup and expression field names referenced by a Q condition."""
+        if condition is None:
+            return []
+        field_names = []
+        for child in condition.children:
+            if hasattr(child, 'children'):
+                field_names.extend(self._get_condition_field_names(child))
+            elif isinstance(child, tuple):
+                field_names.append(child[0].split('__', 1)[0])
+                field_names.extend(self._get_expression_field_names(child[1]))
+            else:
+                field_names.extend(self._get_expression_field_names(child))
+        return field_names
+
+    def _get_meta_index_replacements(self, model):
+        """Map each reconciled Meta index to its unambiguous stale field replacements."""
+        if not model._meta.indexes:
+            return {}
+        fields_by_column = {field.column: field for field in model._meta.fields}
+        all_metadata = self._get_all_index_metadata(model)
+        replacements = {}
+        for index in model._meta.indexes:
+            field_names = [field_name for field_name, _ in index.fields_orders]
+            include_names = list(index.include)
+            metadata = all_metadata.get(index.name)
+            if not metadata:
+                continue
+            key_columns = [column for included, column in metadata if not included]
+            included_columns = [column for included, column in metadata if included]
+            if len(field_names) != len(key_columns) or len(include_names) != len(included_columns):
+                continue
+
+            index_replacements = {}
+            for name, column in zip(field_names + include_names, key_columns + included_columns):
+                field = model._meta._forward_fields_map.get(name)
+                if field is None or field.column != column:
+                    field = fields_by_column.get(column)
+                    if field is None:
+                        break
+                    index_replacements[name] = field.name
+            else:
+                replacements[index.name] = index_replacements
+        return replacements
+
+    def _restore_missing_meta_indexes(self, model, old_field, new_field, dropped_index_names):
+        """Recreate a named Meta.indexes entry that was dropped from the
+        table earlier in this _alter_field() call.
+
+        The rename-restoration block above only recreates a Meta.indexes entry
+        whose filtered `condition` references the renamed field; a combined
+        column rename and type/nullability change drops a plain (non-
+        conditional) Meta.indexes entry via _delete_indexes() without
+        recreating it, because the later "column alteration cleanup"
+        restoration is skipped whenever the column was renamed. The
+        AutoField/BigAutoField "drop all indexes" path above drops every
+        index on the table regardless of which field it references, for the
+        same reason - so a dropped index here is not necessarily one that
+        references the renamed field at all; _clone_index_with_replacements()
+        is a no-op for names it doesn't contain, so restoring unconditionally
+        is safe.
+
+        Restricting to `dropped_index_names` (rather than any index simply
+        absent from the catalog) is required: an index declared inline via
+        CreateModel(options={'indexes': [...]}) is legitimately absent until
+        its deferred CREATE INDEX statement runs at schema_editor context
+        exit, and would otherwise be recreated here too, colliding with that
+        still-pending statement once it finally executes.
+
+        When the drop came from the AutoField/BigAutoField path, every index
+        and unique constraint on the table was unconditionally dropped, not
+        just Meta.indexes - also restore db_index=True columns,
+        index_together (Django < 5.1), and unique_together, the same way the
+        non-renamed "column alteration cleanup" path restores them for a
+        plain (non-renamed) AutoField/BigAutoField change.
+
+        Restoring a dropped Meta.constraints UniqueConstraint is not this
+        method's responsibility: _restore_dropped_meta_constraints() is
+        called separately, unconditionally, after this method returns, so
+        there is a single recreation owner shared by every alter path
+        (type change, nullability change, and this AutoField/BigAutoField
+        one) instead of only this one.
+
+        The unique_together restoration is deduplicated against
+        self.deferred_sql for the same reason as Meta.indexes above: a
+        CreateModel(options={'unique_together': ...}) CREATE UNIQUE INDEX in
+        the same combined migration may still be queued (not yet executed)
+        when this AutoField-triggered restoration runs, and executing it
+        again here would collide with the still-pending statement once the
+        schema-editor context exits and runs it.
+        """
+        if not dropped_index_names:
+            return
+        existing_index_names = set(
+            self._db_table_constraint_names(model._meta.db_table, index=True)
+        )
+        for index in model._meta.indexes:
+            if index.name not in dropped_index_names or index.name in existing_index_names:
+                continue
+            restored_index = _clone_index_with_replacements(
+                index, _field_rename_replacements(old_field, old_field.name, new_field.name)
+            )
+            statement = restored_index.create_sql(model, self)
+            if statement:
+                self.execute(statement)
+
+        is_autofield_change = (
+            isinstance(old_field, (AutoField, BigAutoField)) or
+            isinstance(new_field, (AutoField, BigAutoField))
+        )
+        if not is_autofield_change:
+            return
+
+        index_columns = []
+        for field in model._meta.fields:
+            if field.db_index:
+                index_columns.append([field])
+        if django_version < (5, 1):
+            for fields in model._meta.index_together:
+                index_columns.append([model._meta.get_field(f) for f in fields])
+        for columns in index_columns:
+            create_index_sql_statement = self._create_index_sql(model, columns)
+            if str(create_index_sql_statement) not in [str(sql) for sql in self.deferred_sql]:
+                self.execute(create_index_sql_statement)
+
+        for field_names in model._meta.unique_together:
+            columns = [model._meta.get_field(f).column for f in field_names]
+            fields = [model._meta.get_field(f) for f in field_names]
+            condition = ' AND '.join(["[%s] IS NOT NULL" % col for col in columns])
+            if django_version >= (4, 0):
+                statement = self._create_unique_sql(model, fields, condition=condition)
+            else:
+                statement = self._create_unique_sql(model, columns, condition=condition)
+            if statement and str(statement) not in [str(sql) for sql in self.deferred_sql]:
+                self.execute(statement)
+
+    def _restore_dropped_meta_constraints(self, model, old_field, new_field, dropped_index_names):
+        """Recreate a Meta.constraints UniqueConstraint whose physically
+        index-backed representation (e.g. filtered by `condition`, or
+        covering via `include`) was dropped earlier in this _alter_field()
+        call - see the Meta.constraints scan _delete_indexes() performs,
+        and the AutoField/BigAutoField wholesale-drop path above.
+
+        Unlike _restore_missing_meta_indexes(), which is only invoked when
+        the altered column was itself renamed, this method is called
+        unconditionally at the end of _alter_field() for every alter path -
+        type change, nullability change, rename, and AutoField/BigAutoField
+        - so a constraint dropped by any of them is recreated regardless of
+        which one triggered the drop. It is the single owner of
+        Meta.constraints restoration; only a constraint still absent from
+        the catalog is recreated, and only when its rendered CREATE
+        statement is not already queued in self.deferred_sql (mirroring the
+        deferred-creation guard used by _restore_missing_meta_indexes()
+        above, in case its CreateModel(options={'constraints': [...]})
+        CREATE is still pending in the same combined migration).
+        """
+        if not dropped_index_names:
+            return
+        existing_index_names = set(
+            self._db_table_constraint_names(model._meta.db_table, index=True)
+        )
+        for constraint in model._meta.constraints:
+            if (
+                not isinstance(constraint, UniqueConstraint)
+                or constraint.name not in dropped_index_names
+                or constraint.name in existing_index_names
+            ):
+                continue
+            restored_constraint = _clone_constraint_with_replacements(
+                constraint, _field_rename_replacements(old_field, old_field.name, new_field.name)
+            )
+            statement = restored_constraint.create_sql(model, self)
+            if statement and str(statement) not in [str(sql) for sql in self.deferred_sql]:
+                self.execute(statement)
+
+    def _delete_indexes(self, model, old_field, new_field, meta_index_replacements=None):
         if (
             django_version >= (4, 2)
             and isinstance(new_field, ForeignKey)
             and type(new_field.db_comment) != type(None)
             and "fk_on_delete_keep_index" in new_field.db_comment
         ):
-            return
+            return []
+        if isinstance(old_field, (AutoField, BigAutoField)) or isinstance(new_field, (AutoField, BigAutoField)):
+            return []
+
+        meta_index_replacements = meta_index_replacements or {}
         index_columns = []
         index_names = []
         if old_field.db_index and new_field.db_index:
             index_columns.append([old_field.column])
         elif old_field.null != new_field.null:
             index_columns.append([old_field.column])
-        # Handle index_together for only django version < 5.1    
-        if django_version < (5, 1):  
-           # Iterate over each set of field names defined in index_together  
-           for fields in model._meta.index_together:
-              # Get the actual column names for each field in the set
-              columns = [model._meta.get_field(field).column for field in fields]
-              # If the old field's column is among these columns, add to index_columns for later index deletion
-              if old_field.column in columns:
-                 index_columns.append(columns)
+        if django_version < (5, 1):
+            for fields in model._meta.index_together:
+                columns = [model._meta.get_field(field).column for field in fields]
+                if old_field.column in columns or new_field.column in columns:
+                    index_columns.append(columns)
 
+        existing_index_names = set(
+            self._db_table_constraint_names(model._meta.db_table, index=True)
+        )
         for index in model._meta.indexes:
-            columns = [model._meta.get_field(field_name).column for field_name, _ in index.fields_orders]
-            if old_field.column in columns:
-                index_columns.append(columns)
+            if index.name not in existing_index_names:
+                continue
+            replacements = meta_index_replacements.get(index.name, {})
+            reference_names = [
+                field_name for field_name, _ in index.fields_orders
+            ] + list(index.include) + self._get_condition_field_names(index.condition)
+            fields = []
+            for field_name in reference_names:
+                try:
+                    fields.append(
+                        model._meta.get_field(
+                            _resolve_pk_alias(model, replacements.get(field_name, field_name))
+                        )
+                    )
+                except FieldDoesNotExist as exc:
+                    raise FieldDoesNotExist(
+                        "Meta index '%s' references unresolved field '%s'." % (
+                            index.name, field_name
+                        )
+                    ) from exc
+            if old_field.column in [field.column for field in fields] or new_field.column in [field.column for field in fields]:
+                index_names.append(index.name)
+
+        # A Meta.constraints UniqueConstraint that is physically backed by an
+        # index (unlike a plain table CONSTRAINT, e.g. one filtered by
+        # `condition` or covering via `include`) depends on its own key,
+        # include, condition, and expression columns exactly like a plain
+        # Meta.indexes entry does - so it must be dropped here too when the
+        # altered column is among them, or SQL Server rejects the ALTER
+        # COLUMN because the index still depends on the column. Only a
+        # constraint whose name is already a physical index (checked via
+        # `existing_index_names`) is considered; an unconditional
+        # multi-field UniqueConstraint without a condition/include is
+        # implemented as a table CONSTRAINT instead, and is left to
+        # _delete_unique_constraints().
+        for constraint in model._meta.constraints:
+            if not isinstance(constraint, UniqueConstraint) or constraint.name not in existing_index_names:
+                continue
+            reference_names = (
+                list(constraint.fields)
+                + list(constraint.include)
+                + self._get_condition_field_names(constraint.condition)
+                + self._get_expression_field_names(constraint.expressions)
+            )
+            fields = []
+            for field_name in reference_names:
+                try:
+                    fields.append(
+                        model._meta.get_field(_resolve_pk_alias(model, field_name))
+                    )
+                except FieldDoesNotExist as exc:
+                    raise FieldDoesNotExist(
+                        "Meta constraint '%s' references unresolved field '%s'." % (
+                            constraint.name, field_name
+                        )
+                    ) from exc
+            if old_field.column in [field.column for field in fields] or new_field.column in [field.column for field in fields]:
+                index_names.append(constraint.name)
 
         for fields in model._meta.unique_together:
             columns = [model._meta.get_field(field).column for field in fields]
-            if old_field.column in columns:
+            if old_field.column in columns or new_field.column in columns:
                 index_columns.append(columns)
-        if index_columns:
-            # remove duplicates first
-            temp = []
-            for columns in index_columns:
-                if columns not in temp:
-                    temp.append(columns)
-            index_columns = temp
-
-            for columns in index_columns:
-                index_names = self._constraint_names(model, columns, index=True)
-                for index_name in index_names:
-                    self.execute(self._delete_constraint_sql(self.sql_delete_index, model, index_name))
+        for columns in {tuple(columns) for columns in index_columns}:
+            index_names.extend(self._constraint_names(model, columns, index=True))
+        for index_name in set(index_names) & existing_index_names:
+            self.execute(self._delete_constraint_sql(self.sql_delete_index, model, index_name))
         return index_names
 
     def _delete_unique_constraints(self, model, old_field, new_field, strict=False):
@@ -1136,7 +2039,6 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         # afterwards then that is handled separately in _alter_field
         if old_field.unique and new_field.unique:
             unique_columns.append([old_field.column])
-
         # Also consider unique_together because, although this is implemented with a filtered unique INDEX now, we
         # need to handle the possibility that we're acting on a database previously created by an older version of
         # this backend, where unique_together used to be implemented with a CONSTRAINT
@@ -1218,8 +2120,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         if 'DEFAULT' in definition and field.null:
             definition = definition.replace('NULL', 'WITH VALUES')
 
-        if (self.connection.features.supports_nullable_unique_constraints and
-                not field.many_to_many and field.null and field.unique):
+        if self._field_needs_unique_null_index(field):
 
             definition = definition.replace(' UNIQUE', '')
             statement = self._create_index_sql(
@@ -1318,15 +2219,20 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             include = self._index_include_sql(model, include)
 
             if condition:
+                condition = (
+                    condition
+                    if isinstance(condition, (NullableColumns, IndexCondition))
+                    else ' WHERE ' + condition
+                )
                 return Statement(
                     self.sql_create_unique_index,
                     table=self.quote_name(table),
                     name=name,
                     columns=columns,
-                    condition=' WHERE ' + condition,
+                    condition=condition,
                     **statement_args,
                     include=include,
-                    nulls_distinct=''
+                    nulls_distinct='',
                 ) if self.connection.features.supports_partial_indexes else None
             else:
                 return Statement(
@@ -1368,7 +2274,11 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                     table=self.quote_name(table) if isinstance(table, str) else table,
                     name=name,
                     columns=columns,
-                    condition=' WHERE ' + condition,
+                    condition=(
+                        condition
+                        if isinstance(condition, (NullableColumns, IndexCondition))
+                        else ' WHERE ' + condition
+                    ),
                     **statement_args,
                     include=include,
                 ) if self.connection.features.supports_partial_indexes else None
@@ -1391,17 +2301,75 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         indexes, ...).
         """
         if django_version >= (3, 2):
-            return super()._create_index_sql(
+            statement = super()._create_index_sql(
                 model, fields=fields, name=name, suffix=suffix, using=using,
                 db_tablespace=db_tablespace, col_suffixes=col_suffixes, sql=sql,
                 opclasses=opclasses, condition=condition, include=include,
                 expressions=expressions,
             )
-        return super()._create_index_sql(
-            model, fields=fields, name=name, suffix=suffix, using=using,
-            db_tablespace=db_tablespace, col_suffixes=col_suffixes, sql=sql,
-            opclasses=opclasses, condition=condition,
-        )
+        else:
+            statement = super()._create_index_sql(
+                model, fields=fields, name=name, suffix=suffix, using=using,
+                db_tablespace=db_tablespace, col_suffixes=col_suffixes, sql=sql,
+                opclasses=opclasses, condition=condition,
+            )
+        if name is not None and statement is not None:
+            statement.parts['name'] = ExplicitIndexName(
+                model._meta.db_table, name, self.quote_name
+            )
+        return statement
+
+    def _validate_unique_constraint_condition(self, condition, constraint_name):
+        """Recursively verify a conditional UniqueConstraint's Q tree only uses
+        AND connectors with no negation, the only predicate shape SQL Server
+        supports in a filtered index. A root-only check lets a nested OR
+        (`Q(a=1) & (Q(b=2) | Q(c=3))`) or a negated Q (`~Q(a=1)`, which still
+        reports connector == AND at the root) through, producing a filtered-index
+        predicate SQL Server rejects with a raw syntax error instead of this
+        NotImplementedError.
+        """
+        if condition.negated:
+            raise NotImplementedError(
+                "The backend does not support negated conditions on unique constraint %s." %
+                constraint_name
+            )
+        if condition.connector != AND:
+            raise NotImplementedError(
+                "The backend does not support %s conditions on unique constraint %s." %
+                (condition.connector, constraint_name)
+            )
+        for child in condition.children:
+            if hasattr(child, 'children'):
+                self._validate_unique_constraint_condition(child, constraint_name)
+
+    def _create_deferred_unique_constraint_sql(self, model, constraint):
+        """Create a conditional unique constraint as a deferred filtered index."""
+        self._validate_unique_constraint_condition(constraint.condition, constraint.name)
+        condition = IndexCondition(model, constraint.condition, self)
+        kwargs = {
+            'name': constraint.name,
+            'condition': condition,
+            'deferrable': constraint.deferrable,
+            'include': [
+                model._meta.get_field(field_name).column
+                for field_name in constraint.include
+            ],
+            'opclasses': constraint.opclasses,
+        }
+        if hasattr(constraint, '_get_index_expressions'):
+            kwargs['expressions'] = constraint._get_index_expressions(model, self)
+        if hasattr(constraint, 'nulls_distinct'):
+            kwargs['nulls_distinct'] = constraint.nulls_distinct
+        if django_version >= (4, 0):
+            fields = [
+                model._meta.get_field(field_name) for field_name in constraint.fields
+            ]
+        else:
+            fields = [
+                model._meta.get_field(field_name).column
+                for field_name in constraint.fields
+            ]
+        return self._create_unique_sql(model, fields, **kwargs)
 
     def create_model(self, model):
         """
@@ -1420,8 +2388,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
             if (django_version >= (5,0) and field.generated):
                 definition = definition[definition.find('AS'):]
 
-            if (self.connection.features.supports_nullable_unique_constraints and
-                    not field.many_to_many and field.null and field.unique):
+            if self._field_needs_unique_null_index(field):
 
                 definition = definition.replace(' UNIQUE', '')
                 statement = self._create_index_sql(
@@ -1464,7 +2431,7 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 autoinc_sql = self.connection.ops.autoinc_sql(model._meta.db_table, field.column)
                 if autoinc_sql:
                     self.deferred_sql.extend(autoinc_sql)
-                   
+
         # Initialize composite_pk_sql to None; will be set if composite primary key is detected
         composite_pk_sql = None
          # Check if Django version is >= 5.2 and the model has composite primary key fields
@@ -1482,13 +2449,29 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
         for field_names in model._meta.unique_together:
             fields = [model._meta.get_field(field) for field in field_names]
             columns = [model._meta.get_field(field).column for field in field_names]
-            condition = ' AND '.join(["[%s] IS NOT NULL" % col for col in columns])
+            condition = NullableColumns(
+                model._meta.db_table, columns, self.quote_name
+            )
             if django_version >= (4, 0):
                 self.deferred_sql.append(self._create_unique_sql(model, fields, condition=condition))
             else:
                 self.deferred_sql.append(self._create_unique_sql(model, columns, condition=condition))
 
-        constraints = [constraint.constraint_sql(model, self) for constraint in model._meta.constraints]
+        constraints = []
+        for constraint in model._meta.constraints:
+            uses_default_constraint_sql = (
+                constraint.__class__.constraint_sql is UniqueConstraint.constraint_sql
+            )
+            if (
+                isinstance(constraint, UniqueConstraint)
+                and constraint.condition is not None
+                and uses_default_constraint_sql
+            ):
+                statement = self._create_deferred_unique_constraint_sql(model, constraint)
+                if statement is not None:
+                    self.deferred_sql.append(statement)
+            else:
+                constraints.append(constraint.constraint_sql(model, self))
          # If a composite primary key SQL clause was generated, insert it at the beginning of the constraints list
         if composite_pk_sql:
           constraints.insert(0, composite_pk_sql)
@@ -1688,9 +2671,8 @@ class DatabaseSchemaEditor(BaseDatabaseSchemaEditor):
                 self.deferred_sql.remove(sql)
 
     def add_constraint(self, model, constraint):
-        if isinstance(constraint, UniqueConstraint) and constraint.condition and constraint.condition.connector != AND:
-            raise NotImplementedError("The backend does not support %s conditions on unique constraint %s." %
-                                      (constraint.condition.connector, constraint.name))
+        if isinstance(constraint, UniqueConstraint) and constraint.condition:
+            self._validate_unique_constraint_condition(constraint.condition, constraint.name)
         super().add_constraint(model, constraint)
 
     if django_version >= (4, 2):
