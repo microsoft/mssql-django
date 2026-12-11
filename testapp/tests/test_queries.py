@@ -104,6 +104,38 @@ class TestGroupByEscapedPercent(TestCase):
         self.assertEqual(rows, [('%abc%', 2)])
 
 
+class TestCteGroupByParams(TestCase):
+    # Regression test for #412: a raw query that starts with a CTE, has a
+    # GROUP BY and takes parameters failed because the generated DECLARE
+    # statement was not terminated, and WITH must follow a semicolon.
+    def test_cte_with_group_by_and_params(self):
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "WITH a AS (SELECT 1 AS b) SELECT b FROM a WHERE b = %s GROUP BY b",
+                [1],
+            )
+            self.assertEqual(cursor.fetchall(), [(1,)])
+
+    def test_cte_with_group_by_and_repeated_and_null_params(self):
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "WITH a AS (SELECT 1 AS b UNION ALL SELECT 2) "
+                "SELECT b, COUNT(*) FROM a WHERE b = %s OR b = %s OR %s IS NULL GROUP BY b ORDER BY b",
+                [1, 1, None],
+            )
+            self.assertEqual(cursor.fetchall(), [(1, 1), (2, 1)])
+
+    def test_cte_with_leading_semicolon_still_works(self):
+        # ';WITH' is the usual workaround for the unterminated DECLARE; it
+        # must keep working now that the DECLARE ends with a semicolon.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                ";WITH a AS (SELECT 1 AS b) SELECT b FROM a WHERE b = %s GROUP BY b",
+                [1],
+            )
+            self.assertEqual(cursor.fetchall(), [(1,)])
+
+
 class TestIntegerChoicesGroupby(TestCase):
     # Regression test for #540: an IntegerChoices value (an int subclass) passed to a
     # raw query containing GROUP BY raised NotImplementedError because _as_sql_type used

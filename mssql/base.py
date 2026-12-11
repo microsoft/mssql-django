@@ -969,7 +969,7 @@ class CursorWrapper(object):
                 datatype = self._as_sql_type(key[1], key[0])
                 variables.append("%s %s = %%s " % (value, datatype))
                 params.append(key[0])
-            query = ('DECLARE %s \n' % ','.join(variables)) + (query.format(*args))
+            query = ('DECLARE %s;\n' % ','.join(variables)) + (query.format(*args))
         return query, params
 
     def format_params(self, params):
