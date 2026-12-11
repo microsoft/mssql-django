@@ -513,6 +513,60 @@ class DatabaseOperations(BaseDatabaseOperations):
     def _sql_flush_old(self, style, tables, sequences, allow_cascade=False):
         return sequences
 
+    def _tables_with_referencing(self, cursor, tables):
+        """
+        Return `tables` plus every table whose foreign keys reference one of
+        them, directly or through other referencing tables.
+
+        One query reads all foreign keys and resolves the given tables to
+        their object ids, so the cost does not grow with the number of tables
+        and names are compared the way the database compares them (its
+        collation, its default schema). A table outside the connection's
+        default schema is returned as '[schema].[table]'.
+
+        Also returns the added tables that have an identity column, so their
+        identity can be reseeded too.
+        """
+        seeds = " UNION ALL ".join(
+            "SELECT 'seed', NULL, OBJECT_ID(N'{0}', 'U'), NULL, NULL, NULL, NULL".format(
+                self.quote_name(table).replace("'", "''"))
+            for table in tables)
+        cursor.execute(
+            "SELECT 'fk', fk.referenced_object_id, fk.parent_object_id, "
+            "SCHEMA_NAME(p.schema_id), p.name, SCHEMA_NAME(), "
+            "OBJECTPROPERTY(fk.parent_object_id, 'TableHasIdentity') "
+            "FROM sys.foreign_keys fk "
+            "INNER JOIN sys.tables p ON p.object_id = fk.parent_object_id "
+            "WHERE fk.parent_object_id <> fk.referenced_object_id "
+            "UNION ALL " + seeds)
+
+        referencing = {}
+        pending = []
+        has_identity = set()
+        for kind, referenced_id, object_id, schema, name, default_schema, identity in cursor.fetchall():
+            if kind == 'seed':
+                if object_id is not None:
+                    pending.append(object_id)
+                continue
+            if schema != default_schema:
+                name = '%s.%s' % (self.quote_name(schema), self.quote_name(name))
+            referencing.setdefault(referenced_id, []).append((object_id, name))
+            if identity:
+                has_identity.add(object_id)
+
+        result = list(tables)
+        added_with_identity = []
+        seen = set(pending)
+        while pending:
+            for object_id, name in referencing.get(pending.pop(), ()):
+                if object_id not in seen:
+                    seen.add(object_id)
+                    result.append(name)
+                    pending.append(object_id)
+                    if object_id in has_identity:
+                        added_with_identity.append(name)
+        return result, added_with_identity
+
     def sql_flush(self, style, tables, *args, **kwargs):
         """
         Returns a list of SQL statements required to remove all data from
@@ -532,13 +586,34 @@ class DatabaseOperations(BaseDatabaseOperations):
         if not tables:
             return []
 
-        if django_version >= (3, 1):
-            sequences = self._sql_flush_new(style, tables, *args, **kwargs)
-        else:
-            sequences = self._sql_flush_old(style, tables, *args, **kwargs)
-
         from django.db import connections
         cursor = connections[self.connection.alias].cursor()
+
+        seed_tables = tables
+        cascaded_identity_tables = []
+        if kwargs.get('allow_cascade'):
+            tables, cascaded_identity_tables = self._tables_with_referencing(cursor, tables)
+
+        if django_version >= (3, 1):
+            # Model sequences are matched against the given tables only:
+            # _sql_flush_new() compares names case-insensitively, so passing
+            # the cascaded names could pick a model table that only differs
+            # in case on a case-sensitive database.
+            sequences = self._sql_flush_new(style, seed_tables, *args, **kwargs)
+            if kwargs.get('reset_sequences'):
+                # The cascaded tables with an identity come from the catalog,
+                # matched by object id; this covers tables Django doesn't
+                # manage too. Names already selected above are skipped by
+                # exact match; a missed duplicate would only reseed the same
+                # table twice, which is harmless.
+                known = {sequence['table'] for sequence in sequences}
+                sequences = sequences + [
+                    {'table': table, 'column': None}
+                    for table in cascaded_identity_tables
+                    if table not in known
+                ]
+        else:
+            sequences = self._sql_flush_old(style, tables, *args, **kwargs)
 
         seqs = self._build_sequences(sequences, cursor)
 
@@ -558,11 +633,12 @@ class DatabaseOperations(BaseDatabaseOperations):
                           RuntimeWarning)
         else:
             # Then reset the counters on each table.
-            # DBCC CHECKIDENT requires the table name in single quotes
+            # DBCC CHECKIDENT requires the table name in single quotes, so a
+            # quote in the name is doubled
             sql_list.extend(['%s %s (\'%s\', %s, %s) %s %s;' % (
                 style.SQL_KEYWORD('DBCC'),
                 style.SQL_KEYWORD('CHECKIDENT'),
-                self.quote_name(seq["table"]),
+                self.quote_name(seq["table"]).replace("'", "''"),
                 style.SQL_KEYWORD('RESEED'),
                 style.SQL_FIELD('%d' % seq['start_id']),
                 style.SQL_KEYWORD('WITH'),
