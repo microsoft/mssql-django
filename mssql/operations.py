@@ -589,17 +589,23 @@ class DatabaseOperations(BaseDatabaseOperations):
         from django.db import connections
         cursor = connections[self.connection.alias].cursor()
 
+        seed_tables = tables
         cascaded_identity_tables = []
         if kwargs.get('allow_cascade'):
             tables, cascaded_identity_tables = self._tables_with_referencing(cursor, tables)
 
         if django_version >= (3, 1):
-            sequences = self._sql_flush_new(style, tables, *args, **kwargs)
+            # Model sequences are matched against the given tables only:
+            # _sql_flush_new() compares names case-insensitively, so passing
+            # the cascaded names could pick a model table that only differs
+            # in case on a case-sensitive database.
+            sequences = self._sql_flush_new(style, seed_tables, *args, **kwargs)
             if kwargs.get('reset_sequences'):
-                # Cascaded tables that Django doesn't manage aren't in
-                # sequence_list(); reseed their identity as well.
-                # Compared exactly: on a case-sensitive database 'Foo' and
-                # 'foo' are different tables, and reseeding one twice is harmless.
+                # The cascaded tables with an identity come from the catalog,
+                # matched by object id; this covers tables Django doesn't
+                # manage too. Names already selected above are skipped by
+                # exact match; a missed duplicate would only reseed the same
+                # table twice, which is harmless.
                 known = {sequence['table'] for sequence in sequences}
                 sequences = sequences + [
                     {'table': table, 'column': None}
@@ -627,11 +633,12 @@ class DatabaseOperations(BaseDatabaseOperations):
                           RuntimeWarning)
         else:
             # Then reset the counters on each table.
-            # DBCC CHECKIDENT requires the table name in single quotes
+            # DBCC CHECKIDENT requires the table name in single quotes, so a
+            # quote in the name is doubled
             sql_list.extend(['%s %s (\'%s\', %s, %s) %s %s;' % (
                 style.SQL_KEYWORD('DBCC'),
                 style.SQL_KEYWORD('CHECKIDENT'),
-                self.quote_name(seq["table"]),
+                self.quote_name(seq["table"]).replace("'", "''"),
                 style.SQL_KEYWORD('RESEED'),
                 style.SQL_FIELD('%d' % seq['start_id']),
                 style.SQL_KEYWORD('WITH'),

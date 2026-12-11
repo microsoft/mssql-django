@@ -2,6 +2,7 @@
 # Licensed under the BSD license.
 
 import uuid
+from unittest import mock
 
 from django.core.management.color import no_style
 from django.db import connection
@@ -104,6 +105,48 @@ class SqlFlushAllowCascadeTests(TestCase):
         author = Author.objects.create(name='a')
         for _ in range(3):
             self._execute('INSERT INTO %s (author_id) VALUES (%d)' % (table, author.pk))
+        statements = connection.ops.sql_flush(
+            no_style(), [Author._meta.db_table], reset_sequences=True, allow_cascade=True
+        )
+        connection.ops.execute_sql_flush(statements)
+        author = Author.objects.create(name='b')
+        self._execute('INSERT INTO %s (author_id) VALUES (%d)' % (table, author.pk))
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT id FROM %s' % table)
+            self.assertEqual(cursor.fetchone()[0], 1)
+
+    def _unmanaged_identity_child(self, name):
+        table = connection.ops.quote_name(name)
+        self._execute(
+            'CREATE TABLE %s (id int IDENTITY(1, 1) PRIMARY KEY, author_id int NOT NULL REFERENCES %s (id))'
+            % (table, connection.ops.quote_name(Author._meta.db_table))
+        )
+        self.addCleanup(self._execute, 'DROP TABLE %s' % table)
+        return table
+
+    def test_allow_cascade_reseeds_only_model_sequences_of_given_tables(self):
+        # On a case-sensitive database a model table 'FOO' is not the cascaded
+        # table 'foo'. Model sequences come from the given tables only, so a
+        # model table that merely differs in case from a cascaded one is not
+        # reseeded (its rows are not deleted either).
+        child = 'sql_flush_165_%s' % uuid.uuid4().hex[:8]
+        self._unmanaged_identity_child(child)
+        sequences = connection.introspection.sequence_list() + [{'table': child.upper(), 'column': 'id'}]
+        with mock.patch.object(connection.introspection, 'sequence_list', return_value=sequences):
+            statements = connection.ops.sql_flush(
+                no_style(), [Author._meta.db_table], reset_sequences=True, allow_cascade=True
+            )
+        reseeds = [stmt for stmt in statements if stmt.startswith('DBCC CHECKIDENT')]
+        self.assertFalse([stmt for stmt in reseeds if child.upper() in stmt])
+        self.assertTrue([stmt for stmt in reseeds if child in stmt])
+        self.assertTrue([stmt for stmt in reseeds if Author._meta.db_table in stmt])
+
+    def test_allow_cascade_reseeds_cascaded_table_with_apostrophe(self):
+        # DBCC CHECKIDENT takes the table name as a string literal, so a
+        # quote in the name must be doubled.
+        table = self._unmanaged_identity_child("sql_flush_165_%s's" % uuid.uuid4().hex[:8])
+        author = Author.objects.create(name='a')
+        self._execute('INSERT INTO %s (author_id) VALUES (%d)' % (table, author.pk))
         statements = connection.ops.sql_flush(
             no_style(), [Author._meta.db_table], reset_sequences=True, allow_cascade=True
         )
