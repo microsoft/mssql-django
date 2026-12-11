@@ -16,6 +16,7 @@ from django.db.models.functions import (
     Chr, ConcatPair, Greatest, Least, Length, LPad, Random, Repeat, RPad, StrIndex, Substr, Trim
 )
 from django.db.models.sql import compiler
+from django.db.models.sql.where import WhereNode
 from django.db.transaction import TransactionManagementError
 from django.db.utils import NotSupportedError
 if django.VERSION >= (3, 1):
@@ -271,21 +272,59 @@ class _JSONNullDocumentLookup(KeyTransformExact):
     """Keep the JSON document, not its lossy scalar transform, across a subquery."""
 
     def __init__(self, lookup):
+        self.lookup = lookup
         lhs = lookup.lhs
         self.key_transforms = []
         while isinstance(lhs, json_KeyTransform):
-            self.key_transforms.insert(0, lhs.key_name)
+            self.key_transforms.append(lhs)
             lhs = lhs.lhs
         super().__init__(lhs, None)
 
     def as_microsoft(self, compiler, connection):
         lhs = self.lhs
-        for key in self.key_transforms:
-            lhs = json_KeyTransform(key, lhs)
-        return compiler.compile(KeyTransformExact(lhs, None))
+        for transform in reversed(self.key_transforms):
+            rebuilt_transform = transform.copy()
+            rebuilt_transform.set_source_expressions([lhs])
+            lhs = rebuilt_transform
+        if type(self.lookup) is KeyTransformIExact:
+            return compiler.compile(KeyTransformExact(lhs, None))
+        lookup = self.lookup.copy()
+        lookup.lhs = lhs
+        return compiler.compile(lookup)
+
+    @property
+    def identity(self):
+        return super().identity + (self.lookup,)
+
+
+def _is_json_null_exact(lookup):
+    return (
+        isinstance(lookup, KeyTransformExact)
+        and lookup.rhs is None
+        and isinstance(lookup.lhs, json_KeyTransform)
+    )
+
+
+class _GroupedJSONNullCondition(WhereNode):
+    def get_group_by_cols(self):
+        # Group a selected boolean by the same CASE expression used in SELECT.
+        return [self]
 
 
 class SQLCompiler(compiler.SQLCompiler):
+
+    def get_group_by(self, select, order_by):
+        if self.query.group_by is not None:
+            select = [
+                (_GroupedJSONNullCondition(expr.children, expr.connector, expr.negated), sql, alias)
+                if isinstance(expr, WhereNode) and not expr.contains_aggregate
+                and not expr.contains_over_clause
+                and any(_is_json_null_exact(lookup) for lookup in expr.leaves())
+                and self.connection.features.supports_json_openjson
+                else (expr, sql, alias)
+                for expr, sql, alias in select
+            ]
+        return super().get_group_by(select, order_by)
 
     def get_qualify_sql(self):
         # Django projects lookup operands into the inner query. Projecting a

@@ -11,8 +11,9 @@ from django.db.models import (
     Case, CheckConstraint, Count, FilteredRelation, IntegerField, JSONField, Max, Q, Value, When, Window,
 )
 from django.db.models.functions import RowNumber
+from django.db.models.fields.json import KeyTransform, KeyTransformExact
 from django.test import TestCase, skipUnlessDBFeature
-from django.test.utils import CaptureQueriesContext
+from django.test.utils import CaptureQueriesContext, register_lookup
 
 if VERSION >= (3, 1):
     from ..models import Author, JSONModel, Post
@@ -234,6 +235,10 @@ class TestJSONField(TestCase):
                     default=Value(0), output_field=IntegerField(),
                 )).order_by('pk')
                 self.assertSequenceEqual(flagged.values_list('flag', flat=True), [1, 0, 0])
+                boolean_flags = queryset.annotate(flag=condition).order_by('pk')
+                self.assertSequenceEqual(
+                    boolean_flags.values_list('flag', flat=True), [True, False, False],
+                )
                 # Aggregate filters use row indicators without splitting the
                 # chosen group into separate null/non-null/missing groups.
                 grouped = JSONModel.objects.filter(pk__in=[row.pk for row in rows]).annotate(
@@ -323,6 +328,26 @@ class TestJSONField(TestCase):
                     window_payload.filter(**{'payload__' + key: None}).values_list('pk', flat=True),
                     [rows[0].pk],
                 )
+
+    @skipUnlessDBFeature('supports_json_openjson', 'supports_over_clause')
+    def test_custom_json_key_exact_lookup_across_window_filter(self):
+        class NeverMatches(KeyTransformExact):
+            lookup_name = 'exact'
+
+            def as_microsoft(self, compiler, connection):
+                return '1 = 0', ()
+
+        row = JSONModel.objects.create(value={'nested': {'key': None}})
+        queryset = JSONModel.objects.filter(pk=row.pk)
+        condition = Q(value__nested__key=None)
+        with register_lookup(KeyTransform, NeverMatches):
+            self.assertFalse(queryset.filter(condition).exists())
+            self.assertSequenceEqual(
+                queryset.annotate(rn=Window(RowNumber(), order_by='pk'))
+                .filter(Q(rn__lte=0) | condition)
+                .values_list('pk', flat=True),
+                [],
+            )
 
     @skipUnlessDBFeature('supports_json_openjson')
     def test_json_null_keys_in_check_constraints_not_supported(self):
