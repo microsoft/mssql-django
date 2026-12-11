@@ -77,9 +77,9 @@ def sqlserver_ln(self, compiler, connection, **extra_context):
 
 
 def sqlserver_replace(self, compiler, connection, **extra_context):
-    current_db = "CONVERT(varchar, (SELECT DB_NAME()))"
+    # Collation names are sysname (nvarchar(128)); a bare varchar is varchar(30).
     with connection.cursor() as cursor:
-        cursor.execute("SELECT CONVERT(varchar, DATABASEPROPERTYEX(%s, 'collation'))" % current_db)
+        cursor.execute("SELECT CONVERT(nvarchar(128), DATABASEPROPERTYEX(DB_NAME(), 'collation'))")
         default_collation = cursor.fetchone()[0]
     current_collation = default_collation.replace('_CI', '_CS')
     return self.as_sql(
