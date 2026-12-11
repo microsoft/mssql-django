@@ -286,8 +286,6 @@ class _JSONNullDocumentLookup(KeyTransformExact):
             rebuilt_transform = transform.copy()
             rebuilt_transform.set_source_expressions([lhs])
             lhs = rebuilt_transform
-        if type(self.lookup) is KeyTransformIExact:
-            return compiler.compile(KeyTransformExact(lhs, None))
         lookup = self.lookup.copy()
         lookup.lhs = lhs
         return compiler.compile(lookup)
@@ -297,9 +295,12 @@ class _JSONNullDocumentLookup(KeyTransformExact):
         return super().identity + (self.lookup,)
 
 
-def _is_json_null_exact(lookup):
+def _is_json_null_key_lookup(lookup):
     return (
-        isinstance(lookup, KeyTransformExact)
+        (
+            isinstance(lookup, KeyTransformExact)
+            or django.VERSION >= (6, 1) and isinstance(lookup, KeyTransformIExact)
+        )
         and lookup.rhs is None
         and isinstance(lookup.lhs, json_KeyTransform)
     )
@@ -319,7 +320,7 @@ class SQLCompiler(compiler.SQLCompiler):
                 (_GroupedJSONNullCondition(expr.children, expr.connector, expr.negated), sql, alias)
                 if isinstance(expr, WhereNode) and not expr.contains_aggregate
                 and not expr.contains_over_clause
-                and any(_is_json_null_exact(lookup) for lookup in expr.leaves())
+                and any(_is_json_null_key_lookup(lookup) for lookup in expr.leaves())
                 and self.connection.features.supports_json_openjson
                 else (expr, sql, alias)
                 for expr, sql, alias in select
@@ -336,12 +337,7 @@ class SQLCompiler(compiler.SQLCompiler):
         replacements = {
             lookup: _JSONNullDocumentLookup(lookup)
             for lookup in self.qualify.leaves()
-            if (
-                isinstance(lookup, KeyTransformExact)
-                or django.VERSION >= (6, 1) and isinstance(lookup, KeyTransformIExact)
-            )
-            and lookup.rhs is None
-            and isinstance(lookup.lhs, json_KeyTransform)
+            if _is_json_null_key_lookup(lookup)
             and self.connection.features.supports_json_openjson
         }
         self.qualify = self.qualify.replace_expressions(replacements)

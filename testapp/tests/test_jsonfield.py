@@ -239,6 +239,13 @@ class TestJSONField(TestCase):
                 self.assertSequenceEqual(
                     boolean_flags.values_list('flag', flat=True), [True, False, False],
                 )
+                if VERSION >= (6, 1):
+                    boolean_flags = queryset.annotate(
+                        flag=Q(**{f'value__{key}__iexact': None}),
+                    ).order_by('pk')
+                    self.assertSequenceEqual(
+                        boolean_flags.values_list('flag', flat=True), [True, False, False],
+                    )
                 # Aggregate filters use row indicators without splitting the
                 # chosen group into separate null/non-null/missing groups.
                 grouped = JSONModel.objects.filter(pk__in=[row.pk for row in rows]).annotate(
@@ -339,15 +346,19 @@ class TestJSONField(TestCase):
 
         row = JSONModel.objects.create(value={'nested': {'key': None}})
         queryset = JSONModel.objects.filter(pk=row.pk)
-        condition = Q(value__nested__key=None)
+        lookups = ('exact', 'iexact') if VERSION >= (6, 1) else ('exact',)
+        self.addCleanup(KeyTransform.register_lookup, KeyTransform.get_class_lookups()['exact'])
         with register_lookup(KeyTransform, NeverMatches):
-            self.assertFalse(queryset.filter(condition).exists())
-            self.assertSequenceEqual(
-                queryset.annotate(rn=Window(RowNumber(), order_by='pk'))
-                .filter(Q(rn__lte=0) | condition)
-                .values_list('pk', flat=True),
-                [],
-            )
+            for lookup in lookups:
+                with self.subTest(lookup=lookup):
+                    condition = Q(**{f'value__nested__key__{lookup}': None})
+                    self.assertFalse(queryset.filter(condition).exists())
+                    self.assertSequenceEqual(
+                        queryset.annotate(rn=Window(RowNumber(), order_by='pk'))
+                        .filter(Q(rn__lte=0) | condition)
+                        .values_list('pk', flat=True),
+                        [],
+                    )
 
     @skipUnlessDBFeature('supports_json_openjson')
     def test_json_null_keys_in_check_constraints_not_supported(self):
