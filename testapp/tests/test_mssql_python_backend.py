@@ -252,12 +252,13 @@ class TestMssqlPythonConnectionState(SimpleTestCase):
         wrapper = base.DatabaseWrapper({"OPTIONS": {}}, alias="optin_mars")
         wrapper.connection = mock.MagicMock()
         wrapper.get_system_datetime = datetime.datetime(2026, 1, 1)
+        pyodbc_mars = base.os.name == "nt"
         for use_python_driver, native_driver, expected in (
-            (False, "MSODBCSQL18.DLL", True),
+            (False, "MSODBCSQL18.DLL", pyodbc_mars),
             (True, "MSODBCSQL18.DLL", False),
-            (False, "MSODBCSQL18.DLL", True),
+            (False, "MSODBCSQL18.DLL", pyodbc_mars),
             (True, "libmsodbcsql.18.dylib", False),
-            (False, "MSODBCSQL18.DLL", True),
+            (False, "MSODBCSQL18.DLL", pyodbc_mars),
             (False, "libtdsodbc.so", False),
         ):
             with self.subTest(python_driver=use_python_driver, native_driver=native_driver):
