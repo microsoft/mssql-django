@@ -314,15 +314,22 @@ class _GroupedJSONNullCondition(WhereNode):
 
 class SQLCompiler(compiler.SQLCompiler):
 
+    def _group_json_null_condition(self, expression):
+        condition = WhereNode([expression]) if _is_json_null_key_lookup(expression) else expression
+        if (
+            isinstance(condition, WhereNode)
+            and not condition.contains_aggregate
+            and not condition.contains_over_clause
+            and any(_is_json_null_key_lookup(lookup) for lookup in condition.leaves())
+            and self.connection.features.supports_json_openjson
+        ):
+            return _GroupedJSONNullCondition(condition.children, condition.connector, condition.negated)
+        return expression
+
     def get_group_by(self, select, order_by):
         if self.query.group_by is not None:
             select = [
-                (_GroupedJSONNullCondition(expr.children, expr.connector, expr.negated), sql, alias)
-                if isinstance(expr, WhereNode) and not expr.contains_aggregate
-                and not expr.contains_over_clause
-                and any(_is_json_null_key_lookup(lookup) for lookup in expr.leaves())
-                and self.connection.features.supports_json_openjson
-                else (expr, sql, alias)
+                (self._group_json_null_condition(expr), sql, alias)
                 for expr, sql, alias in select
             ]
         return super().get_group_by(select, order_by)

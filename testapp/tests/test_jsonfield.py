@@ -254,6 +254,18 @@ class TestJSONField(TestCase):
                 self.assertSequenceEqual(grouped, [{'bucket': 1, 'n': 3, 'null_count': 1}])
 
     @skipUnlessDBFeature('supports_json_openjson')
+    def test_json_null_lookup_annotation_alongside_grouped_aggregates(self):
+        rows = [JSONModel.objects.create(value=value) for value in ({'key': None}, {'key': 1}, {})]
+        queryset = JSONModel.objects.filter(pk__in=[row.pk for row in rows]).values('pk').annotate(
+            count=Count('pk'),
+        ).annotate(
+            flag=KeyTransformExact(KeyTransform('key', 'value', output_field=JSONField()), None),
+        ).order_by('pk')
+        self.assertSequenceEqual(
+            queryset.values_list('count', 'flag'), [(1, True), (1, False), (1, False)],
+        )
+
+    @skipUnlessDBFeature('supports_json_openjson')
     def test_json_null_grouped_case_inside_aggregate_expression(self):
         for key, values in (
             ('key', [{'key': None}, {'key': 1}, {}]),
