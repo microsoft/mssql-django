@@ -186,3 +186,7 @@ Use prompt files via slash-style workspace paths:
 - `/.github/prompts/mssql-django-dev-environment-setup.prompt.md` - Development environment setup.
 - `/.github/prompts/mssql-django-run-unit-tests.prompt.md` - mssql-django unit test workflow.
 - `/.github/prompts/mssql-django-run-django-test-suite.prompt.md` - Upstream Django suite workflow.
+
+## Agent References
+
+- `/.github/agents/release-manager.agent.md` - Release Manager: guides a release from change gathering and the `RELEASE:` PR through tagging, the ADO release pipelines, PyPI verification, and the GitHub release.
