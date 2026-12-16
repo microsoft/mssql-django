@@ -4,8 +4,12 @@ All notable user-facing changes to mssql-django are documented in this file.
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-16
+
 ### Fixed
 
+- Escaped closing brackets (`]`) when quoting SQL Server identifiers
+  ([#610]).
 - Preserved structured `Meta.indexes` and conditional/covering
   `UniqueConstraint` definitions - including their positional expressions -
   across `RenameField`-plus-`AlterField` migrations (split or combined),
@@ -134,7 +138,8 @@ All notable user-facing changes to mssql-django are documented in this file.
 - Fixed ordered `StringAgg`, including `OuterRef` handling ([#511]).
 - Excluded `testapp` from distributed packages ([#503]).
 
-[Unreleased]: https://github.com/microsoft/mssql-django/compare/2.0.0...dev
+[Unreleased]: https://github.com/microsoft/mssql-django/compare/2.0.1...dev
+[2.0.1]: https://github.com/microsoft/mssql-django/compare/2.0.0...2.0.1
 [2.0.0]: https://github.com/microsoft/mssql-django/compare/1.8.0...2.0.0
 [1.8.0]: https://github.com/microsoft/mssql-django/releases/tag/1.8.0
 [1.7.4]: https://github.com/microsoft/mssql-django/releases/tag/1.7.4
@@ -183,5 +188,6 @@ All notable user-facing changes to mssql-django are documented in this file.
 [#600]: https://github.com/microsoft/mssql-django/pull/600
 [#605]: https://github.com/microsoft/mssql-django/pull/605
 [#609]: https://github.com/microsoft/mssql-django/pull/609
+[#610]: https://github.com/microsoft/mssql-django/pull/610
 [#613]: https://github.com/microsoft/mssql-django/pull/613
 [#627]: https://github.com/microsoft/mssql-django/pull/627
