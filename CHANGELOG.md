@@ -6,6 +6,10 @@ All notable user-facing changes to mssql-django are documented in this file.
 
 ### Fixed
 
+- Fixed `Replace()` raising "Invalid collation" when the database's
+  case-insensitive collation has no `_CS` twin, such as
+  `SQL_Latin1_General_CP1_CI_AI`
+  ([#420](https://github.com/microsoft/mssql-django/issues/420)).
 - Preserved structured `Meta.indexes` and conditional/covering
   `UniqueConstraint` definitions - including their positional expressions -
   across `RenameField`-plus-`AlterField` migrations (split or combined),

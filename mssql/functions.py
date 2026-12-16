@@ -76,12 +76,46 @@ def sqlserver_ln(self, compiler, connection, **extra_context):
     return self.as_sql(compiler, connection, function='LOG', **extra_context)
 
 
+def _case_sensitive_collation(cursor, collation):
+    """
+    Return a case-sensitive collation to use in place of `collation`.
+
+    Not every case-insensitive collation has a `_CS` twin: there is no
+    SQL_Latin1_General_CP1_CS_AI, and the SQL_*_Pref_* collations have no
+    case-sensitive form at all. Prefer the `_CS` twin, then the `_CS_AS` twin,
+    then a binary collation with the same code page (Latin1_General first).
+    """
+    case_sensitive = collation.replace('_CI', '_CS')
+    if case_sensitive == collation:
+        return collation
+    accent_sensitive = case_sensitive.replace('_AI', '_AS')
+    # COLLATIONPROPERTY() is NULL for a collation that does not exist.
+    cursor.execute(
+        "SELECT CAST(COLLATIONPROPERTY(%s, 'CodePage') AS int), "
+        "CAST(COLLATIONPROPERTY(%s, 'CodePage') AS int)",
+        [case_sensitive, accent_sensitive],
+    )
+    has_case_sensitive, has_accent_sensitive = cursor.fetchone()
+    if has_case_sensitive is not None:
+        return case_sensitive
+    if has_accent_sensitive is not None:
+        return accent_sensitive
+    cursor.execute(
+        "SELECT TOP 1 name FROM sys.fn_helpcollations() WHERE RIGHT(name, 5) = '_BIN2' "
+        "AND COLLATIONPROPERTY(name, 'CodePage') = COLLATIONPROPERTY(%s, 'CodePage') "
+        "ORDER BY CASE WHEN CHARINDEX('Latin1_General', name) > 0 THEN 0 ELSE 1 END, name",
+        [collation],
+    )
+    row = cursor.fetchone()
+    return row[0] if row else case_sensitive
+
+
 def sqlserver_replace(self, compiler, connection, **extra_context):
     current_db = "CONVERT(varchar, (SELECT DB_NAME()))"
     with connection.cursor() as cursor:
         cursor.execute("SELECT CONVERT(varchar, DATABASEPROPERTYEX(%s, 'collation'))" % current_db)
         default_collation = cursor.fetchone()[0]
-    current_collation = default_collation.replace('_CI', '_CS')
+        current_collation = _case_sensitive_collation(cursor, default_collation)
     return self.as_sql(
             compiler, connection, function='REPLACE',
             template = 'REPLACE(%s COLLATE %s)' % ('%(expressions)s', current_collation),
