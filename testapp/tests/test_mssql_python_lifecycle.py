@@ -91,7 +91,12 @@ class TestMssqlPythonLifecycle(SimpleTestCase):
         self.assertFalse(self.wrapper.features.can_use_chunked_reads)
 
     def test_reconnection_refreshes_mars_capabilities_for_selected_driver(self):
-        for driver, expected in (("pyodbc", True), ("mssql_python", False), ("pyodbc", True)):
+        pyodbc_mars = base.os.name == "nt"
+        for driver, expected in (
+            ("pyodbc", pyodbc_mars),
+            ("mssql_python", False),
+            ("pyodbc", pyodbc_mars),
+        ):
             with self.subTest(driver=driver):
                 self.wrapper.close()
                 self.params["OPTIONS"]["python_driver"] = driver

@@ -6,6 +6,8 @@ All notable user-facing changes to mssql-django are documented in this file.
 
 ### Fixed
 
+- Stopped reporting MARS and chunked reads as available by default on Linux and
+  macOS pyodbc connections when MARS is not enabled ([#618]).
 - Preserved structured `Meta.indexes` and conditional/covering
   `UniqueConstraint` definitions - including their positional expressions -
   across `RenameField`-plus-`AlterField` migrations (split or combined),
