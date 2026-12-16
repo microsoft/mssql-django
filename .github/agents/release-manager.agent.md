@@ -23,12 +23,13 @@ Execute in this order — never skip or reorder:
 3. Draft the GitHub release notes
 4. Wait for PR approval and green checks, then merge the latest `dev` *(gate)*
 5. Tag the final release-branch candidate
-6. Run the dummy release pipeline *(optional, manual)*
-7. Run the official release pipeline *(explicit authorization — publishes to PyPI)*
-8. Verify PyPI
-9. Publish the GitHub release
-10. Merge the release PR into `dev`
-11. Post-release verification, documentation audit, and announcement
+6. Create or update the GitHub draft release from the approved notes
+7. Run the dummy release pipeline *(optional, manual)*
+8. Run the official release pipeline *(explicit authorization — publishes to PyPI)*
+9. Verify PyPI
+10. Publish the existing GitHub draft after PyPI verification
+11. Merge the release PR into `dev`
+12. Post-release verification, documentation audit, and announcement
 
 ---
 
@@ -302,7 +303,45 @@ anything else to the release branch until PyPI publication completes.
 
 ---
 
-## STEP 6 — Dummy Release Pipeline (Optional Preflight)
+## STEP 6 — Create the GitHub Draft Release
+
+After the final tag exists and the release notes have been approved, create the
+GitHub release as a **draft**. Do this yourself; do not ask the user to create it.
+The draft is private to repository collaborators until it is published.
+
+First check whether a release already exists for `X.Y.Z`:
+
+```powershell
+gh api repos/microsoft/mssql-django/releases --paginate `
+  --jq '.[] | select(.tag_name == "X.Y.Z") | {id,tag_name,name,draft,html_url}'
+```
+
+- If no release exists, create one from the existing tag and approved notes:
+
+```powershell
+gh release create X.Y.Z --repo microsoft/mssql-django --verify-tag --draft `
+  --title "X.Y.Z" --notes-file release-notes-X.Y.Z.md
+```
+
+- If a draft already exists for this tag, inspect it and update it rather than
+  creating a duplicate:
+
+```powershell
+gh release edit X.Y.Z --repo microsoft/mssql-django --draft `
+  --title "X.Y.Z" --notes-file release-notes-X.Y.Z.md
+```
+
+- If a **published** release already exists for this tag, do not overwrite or
+  recreate it. Stop, report the existing release URL, and ask the user how to
+  proceed.
+
+Verify that the release is still a draft, uses tag `X.Y.Z`, and contains the
+approved notes. Record its URL. Do not publish it until Step 10, after PyPI has
+been verified.
+
+---
+
+## STEP 7 — Dummy Release Pipeline (Optional Preflight)
 
 > ⚠️ **MANUAL**: An authorized user queues definition 2242.
 
@@ -326,7 +365,7 @@ If any other step fails, halt and investigate.
 
 ---
 
-## STEP 7 — Official Release Pipeline
+## STEP 8 — Official Release Pipeline
 
 > ⚠️ **CONFIRM WITH USER**: Ask **"Ready to publish mssql-django X.Y.Z to production
 > PyPI? Definition 965 builds and publishes in one run and cannot be undone."**
@@ -345,7 +384,7 @@ Record the run URL.
 
 ---
 
-## STEP 8 — Verify PyPI
+## STEP 9 — Verify PyPI
 
 ```powershell
 $p = Invoke-RestMethod https://pypi.org/pypi/mssql-django/X.Y.Z/json
@@ -371,21 +410,23 @@ The printed version must be `X.Y.Z`. Delete the environment afterwards.
 
 ---
 
-## STEP 9 — Publish the GitHub Release
+## STEP 10 — Publish the GitHub Draft
 
-After PyPI is verified, publish from the existing tag using the approved notes:
+Only after PyPI verification in Step 9 succeeds, publish the existing draft.
+Verify the draft's notes and tag before publishing:
 
 ```powershell
-gh release create X.Y.Z --repo microsoft/mssql-django --verify-tag `
-  --title "X.Y.Z" --notes-file release-notes-X.Y.Z.md --latest
+gh release view X.Y.Z --repo microsoft/mssql-django
+gh release edit X.Y.Z --repo microsoft/mssql-django --draft=false --latest
 ```
 
-Use the version as the title, as previous patch releases have. Confirm the
-release page, the notes, and the comparison link.
+Do not use `gh release create` here: Step 6 already created the draft. Confirm
+that the release is now published, marked latest, and has the approved notes and
+correct comparison link.
 
 ---
 
-## STEP 10 — Merge the Release PR
+## STEP 11 — Merge the Release PR
 
 Merge the approved PR into `dev` only after PyPI and the GitHub release are live:
 
@@ -397,7 +438,7 @@ gh pr merge <PR> --repo microsoft/mssql-django --squash
 
 ---
 
-## STEP 11 — Post-Release
+## STEP 12 — Post-Release
 
 1. Verify all four surfaces independently: PyPI, the GitHub tag, the GitHub
    release, and the merged release PR.
@@ -442,14 +483,15 @@ mssql-django X.Y.Z release
 [ ] 10. PR approved and required checks green (GATE)
 [ ] 11. Latest dev merged; PR still limited to setup.py and CHANGELOG.md
 [ ] 12. Tag X.Y.Z pushed and matches origin/release/X.Y.Z
-[ ] 13. Dummy pipeline 2242 failed only at the Maven ESRP step (optional)
-[ ] 14. User explicitly authorized production PyPI publication (GATE)
-[ ] 15. Official pipeline 965 succeeded
-[ ] 16. PyPI files, metadata, and hashes verified; clean install passed
-[ ] 17. GitHub release published from the tag and marked latest
-[ ] 18. Release PR merged into dev
-[ ] 19. All four surfaces verified; README and wiki audited
-[ ] 20. Teams announcement drafted and approved
+[ ] 13. GitHub draft created or updated from approved notes and verified
+[ ] 14. Dummy pipeline 2242 failed only at the Maven ESRP step (optional)
+[ ] 15. User explicitly authorized production PyPI publication (GATE)
+[ ] 16. Official pipeline 965 succeeded
+[ ] 17. PyPI files, metadata, and hashes verified; clean install passed
+[ ] 18. Existing GitHub draft published and marked latest
+[ ] 19. Release PR merged into dev
+[ ] 20. All four surfaces verified; README and wiki audited
+[ ] 21. Teams announcement drafted and approved
 ```
 
 ## Starting a Release
