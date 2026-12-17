@@ -25,7 +25,9 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 MARKER = "<!-- ado-coverage-report -->"
-MARKER_BUILD_RE = re.compile(r"<!-- ado-coverage-build: (\d+)")
+MARKER_BUILD_RE = re.compile(
+    r"<!-- ado-coverage-build: (\d+) sha: [0-9a-f]{40,64} -->"
+)
 API = "https://api.github.com"
 HTTP_TIMEOUT = 20
 # GitHub rejects comment bodies over 65536 characters.
@@ -196,8 +198,11 @@ class GitHubError(RuntimeError):
 def read_token(path):
     if not path or not os.path.isfile(path):
         return ""
-    with open(path, encoding="utf-8") as f:
-        return f.read().strip()
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 
 def github(method, path, credential, body=None):
@@ -230,8 +235,9 @@ def find_sticky_comments(owner, repo, pr, token):
         matches.extend(
             c for c in comments
             if (c.get("user") or {}).get("login") == BOT_LOGIN
-            and MARKER in (c.get("body") or "")
-            and MARKER_BUILD_RE.search(c.get("body") or "")
+            and len((lines := (c.get("body") or "").splitlines())) >= 2
+            and lines[0] == MARKER
+            and MARKER_BUILD_RE.fullmatch(lines[1])
         )
         if len(comments) < 100:
             return sorted(matches, key=lambda c: c["id"])
@@ -239,7 +245,8 @@ def find_sticky_comments(owner, repo, pr, token):
 
 
 def comment_build_id(comment):
-    match = MARKER_BUILD_RE.search(comment.get("body") or "")
+    lines = (comment.get("body") or "").splitlines()
+    match = MARKER_BUILD_RE.fullmatch(lines[1]) if len(lines) >= 2 else None
     return int(match.group(1)) if match else 0
 
 

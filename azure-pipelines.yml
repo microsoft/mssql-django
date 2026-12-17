@@ -149,10 +149,9 @@ jobs:
           umask 077
           token_file="$AGENT_TEMPDIRECTORY/github-token"
           rm -f "$token_file"
-          header="$(git config --get 'http.https://github.com/microsoft/mssql-django.extraheader' || true)"
-          for key in $(git config --name-only --get-regexp '^http\..*\.extraheader$' || true); do
-            git config --unset-all "$key"
-          done
+          extraheader='http.https://github.com/microsoft/mssql-django.extraheader'
+          header="$(git config --local --get "$extraheader" || true)"
+          git config --local --unset-all "$extraheader" || true
           case "$header" in
             [Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]:\ [Bb][Aa][Ss][Ii][Cc]\ *) ;;
             *) echo "##vso[task.logissue type=warning]No GitHub token in the checkout config; the coverage comment will be skipped."
@@ -164,8 +163,12 @@ jobs:
             echo "##vso[task.logissue type=warning]Could not read the GitHub token from the checkout config; the coverage comment will be skipped."
             exit 0
           fi
-          echo "##vso[task.setsecret]$token"
           printf '%s' "$token" > "$token_file"
+          if ! chmod 600 "$token_file"; then
+            rm -f "$token_file"
+            echo "##vso[task.logissue type=warning]Could not secure the checkout token file; the coverage comment will be skipped."
+            exit 0
+          fi
         displayName: Move GitHub token out of the checkout
         continueOnError: true
 
@@ -233,9 +236,8 @@ jobs:
 
       - script: |
           rm -f "$AGENT_TEMPDIRECTORY/github-token"
-          for key in $(git config --name-only --get-regexp '^http\..*\.extraheader$' || true); do
-            git config --unset-all "$key"
-          done
+          git config --local --unset-all \
+            'http.https://github.com/microsoft/mssql-django.extraheader' || true
         displayName: Remove GitHub token
         condition: always()
         continueOnError: true
