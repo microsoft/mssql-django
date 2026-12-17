@@ -40,7 +40,7 @@ setup(
     'Release Notes': 'https://github.com/microsoft/mssql-django/releases',
     },
     license='BSD',
-    packages=find_packages(exclude=['testapp', 'testapp.*']),
+    packages=find_packages(include=['mssql', 'mssql.*']),
     python_requires='>=3.10',
     install_requires=[
         'django>=5.2,<6.2',

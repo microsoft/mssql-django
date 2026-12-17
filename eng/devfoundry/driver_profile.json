@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "name": "mssql-django",
+  "description": "Django-specific engineering profile. Generic factory code reads this file; other SQL drivers can supply their own profile and skills.",
+  "base_branch": "dev",
+  "maintainer_role": "maintain",
+  "branch_prefix": "devfoundry/issue-",
+  "pr_title_prefix": "FIX:",
+  "issue_reference": "Issue: #{number}",
+  "classification_labels": {
+    "bug": "bug",
+    "enhancement": "enhancement",
+    "feature": "feature",
+    "needs-information": "needs-information"
+  },
+  "escalation_labels": ["security", "area: connectivity-auth"],
+  "ready_label": "devfoundry: ready-for-human-review",
+  "drivers": {
+    "pyodbc": {"env": {"MSSQL_PYTHON_DRIVER": "pyodbc"}},
+    "mssql_python": {"env": {"MSSQL_PYTHON_DRIVER": "mssql_python"}}
+  },
+  "shared_paths": ["mssql/"],
+  "product_paths": ["mssql/"],
+  "test_paths": ["testapp/tests/", "testapp/models.py", "testapp/migrations/"],
+  "allowed_extra_paths": ["CHANGELOG.md"],
+  "forbidden_paths": [
+    ".github/", "eng/", "OneBranchPipelines/", "setup.py", "setup.cfg", "MANIFEST.in",
+    "tox.ini", "test.sh", "azure-pipelines", "SECURITY.md", "testapp/settings.py",
+    "testapp/runners.py", "manage.py"
+  ],
+  "health_command": ["{python}", "-m", "testapp.check_driver"],
+  "test_command": ["{python}", "manage.py", "test", "{labels}", "--noinput", "-v", "2"],
+  "required_checks": [],
+  "max_repair_attempts": 3,
+  "test_timeout_seconds": 1800
+}

@@ -3,3 +3,6 @@ include MANIFEST.in
 include README.md
 recursive-include mssql *.py
 recursive-exclude docker *
+prune eng
+prune .github
+prune .devfoundry
