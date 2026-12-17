@@ -5,9 +5,12 @@
 Tests for mssql/operations.py — DatabaseOperations helpers.
 """
 
+import datetime
+import zoneinfo
 from unittest import mock
 
 from django.test import SimpleTestCase
+from django.test.utils import override_settings
 
 from mssql.operations import DatabaseOperations
 
@@ -64,3 +67,23 @@ class TestQuoteName(SimpleTestCase):
     def test_dot_in_name(self):
         """Dots are treated as literal characters, not schema separators."""
         self.assertEqual(_ops().quote_name("schema.table"), "[schema.table]")
+
+
+class TestDateTimeFieldAdaptation(SimpleTestCase):
+    @override_settings(USE_TZ=True)
+    def test_aware_datetime_uses_per_database_timezone(self):
+        database_timezone = zoneinfo.ZoneInfo("Europe/Berlin")
+        operations = DatabaseOperations(
+            mock.MagicMock(timezone_name="Europe/Berlin", timezone=database_timezone)
+        )
+        value = datetime.datetime(2024, 3, 28, 16)
+
+        read = operations.convert_datetimefield_value(value, None, operations.connection)
+        adapted = operations.adapt_datetimefield_value(read)
+
+        self.assertEqual(
+            read,
+            datetime.datetime(2024, 3, 28, 16, tzinfo=database_timezone),
+        )
+        self.assertEqual(adapted, read)
+        self.assertIs(adapted.tzinfo, database_timezone)
