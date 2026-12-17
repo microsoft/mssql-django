@@ -166,6 +166,8 @@ steps:
           eq(variables['tox.env'], 'py314-django61'),
           eq(variables['Build.Reason'], 'PullRequest'),
           eq(variables['System.PullRequest.IsFork'], 'False'))
+    # Informational: an artifact upload failure must not fail PR validation.
+    continueOnError: true
     inputs:
       targetPath: 'django/coverage.xml'
       artifact: 'coverage-xml'
