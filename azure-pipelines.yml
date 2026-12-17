@@ -112,6 +112,63 @@ jobs:
     steps:
       - template: azure-pipelines-steps-linux.yml
 
+  # Posts one sticky coverage comment on same-repo PRs through a GitHub App.
+  # Only this job maps the app secrets, and it runs no PR code: it reads the
+  # coverage report and git history. ADO withholds secrets from fork builds,
+  # so the script skips with a warning there. It is informational, so its
+  # failures never fail PR validation.
+  - job: Coverage_Comment
+    displayName: Post coverage comment on PR
+    dependsOn: Linux_Core
+    condition: |
+      and(not(canceled()),
+          eq(variables['Build.Reason'], 'PullRequest'),
+          eq(variables['System.PullRequest.IsFork'], 'False'))
+    continueOnError: true
+    timeoutInMinutes: 15
+    pool:
+      name: Django-1ES-pool
+      demands:
+      - imageOverride -equals Ubuntu22.04-AzurePipelines
+
+    steps:
+      # HEAD is refs/pull/N/merge; depth 2 also fetches HEAD^1, the target branch tip.
+      - checkout: self
+        fetchDepth: 2
+
+      - task: UsePythonVersion@0
+        inputs:
+          versionSpec: '3.12'
+        displayName: Use Python 3.12
+
+      - task: DownloadPipelineArtifact@2
+        displayName: Download coverage.xml
+        continueOnError: true
+        inputs:
+          buildType: current
+          artifactName: coverage-xml
+          targetPath: $(Agent.TempDirectory)/coverage
+
+      - script: python -m pip install --disable-pip-version-check diff-cover==12.0.0
+        displayName: Install diff-cover
+        continueOnError: true
+        timeoutInMinutes: 5
+
+      - script: >-
+          python azure-pipelines-scripts/post_coverage_comment.py
+          --coverage "$(Agent.TempDirectory)/coverage/coverage.xml"
+          --repo microsoft/mssql-django
+          --pr "$(System.PullRequest.PullRequestNumber)"
+          --build-id "$(Build.BuildId)"
+          --head-sha "$(System.PullRequest.SourceCommitId)"
+          --build-url "$(System.CollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
+        displayName: Post coverage comment
+        continueOnError: true
+        timeoutInMinutes: 5
+        env:
+          GITHUB_APP_ID: $(GITHUB_APP_ID)
+          GITHUB_APP_PRIVATE_KEY: $(GITHUB_APP_PRIVATE_KEY)
+
   - job: Linux_MssqlPython
     displayName: Linux (mssql-python, nightly)
     condition: or(eq(variables['Build.Reason'], 'Schedule'), eq(variables['Build.Reason'], 'Manual'))
