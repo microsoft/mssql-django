@@ -113,9 +113,12 @@ jobs:
       - template: azure-pipelines-steps-linux.yml
 
   # Posts one sticky coverage comment on same-repo PRs through a GitHub App.
-  # Only this job maps the app secrets, and it runs no PR code: it reads the
-  # coverage report and git history. ADO withholds secrets from fork builds,
-  # so the script skips with a warning there. It is informational, so its
+  # This job runs no code from the PR: it uses post_coverage_comment.py from
+  # the target branch (HEAD^1), runs Python with -I from a temp directory so
+  # nothing in the checkout can be imported, and only reads coverage.xml and
+  # git history. Rendering (diff-cover) runs without secrets; only the final
+  # post step maps the app secrets. ADO withholds secrets from fork builds, so
+  # the post step skips with a warning there. It is informational, so its
   # failures never fail PR validation.
   - job: Coverage_Comment
     displayName: Post coverage comment on PR
@@ -136,6 +139,15 @@ jobs:
       - checkout: self
         fetchDepth: 2
 
+      - script: |
+          if git cat-file -e HEAD^1:azure-pipelines-scripts/post_coverage_comment.py 2>/dev/null; then
+            git show HEAD^1:azure-pipelines-scripts/post_coverage_comment.py > "$AGENT_TEMPDIRECTORY/post_coverage_comment.py"
+          else
+            echo "##vso[task.logissue type=warning]post_coverage_comment.py is not on the target branch yet; skipping the coverage comment."
+          fi
+        displayName: Load comment script from the target branch
+        continueOnError: true
+
       - task: UsePythonVersion@0
         inputs:
           versionSpec: '3.12'
@@ -149,20 +161,36 @@ jobs:
           artifactName: coverage-xml
           targetPath: $(Agent.TempDirectory)/coverage
 
-      - script: python -m pip install --disable-pip-version-check diff-cover==12.0.0
+      - script: python -I -m pip install --disable-pip-version-check --no-input diff-cover==12.0.0
         displayName: Install diff-cover
+        workingDirectory: $(Agent.TempDirectory)
         continueOnError: true
         timeoutInMinutes: 5
 
-      - script: >-
-          python azure-pipelines-scripts/post_coverage_comment.py
-          --coverage "$(Agent.TempDirectory)/coverage/coverage.xml"
-          --repo microsoft/mssql-django
-          --pr "$(System.PullRequest.PullRequestNumber)"
-          --build-id "$(Build.BuildId)"
-          --head-sha "$(System.PullRequest.SourceCommitId)"
-          --build-url "$(System.CollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
+      # Runs in the checkout because diff-cover reads git history; no secrets here.
+      - script: |
+          script="$AGENT_TEMPDIRECTORY/post_coverage_comment.py"
+          [ -f "$script" ] || exit 0
+          python -I "$script" --dry-run \
+            --coverage "$AGENT_TEMPDIRECTORY/coverage/coverage.xml" \
+            --output "$AGENT_TEMPDIRECTORY/coverage-comment.md" \
+            --repo microsoft/mssql-django \
+            --pr "$(System.PullRequest.PullRequestNumber)" \
+            --build-id "$(Build.BuildId)" \
+            --head-sha "$(System.PullRequest.SourceCommitId)" \
+            --build-url "$(System.CollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
+        displayName: Render coverage comment
+        continueOnError: true
+        timeoutInMinutes: 5
+
+      - script: |
+          script="$AGENT_TEMPDIRECTORY/post_coverage_comment.py"
+          body="$AGENT_TEMPDIRECTORY/coverage-comment.md"
+          [ -f "$script" ] && [ -f "$body" ] || exit 0
+          python -I "$script" --post-body "$body" --repo microsoft/mssql-django \
+            --pr "$(System.PullRequest.PullRequestNumber)" --build-id "$(Build.BuildId)"
         displayName: Post coverage comment
+        workingDirectory: $(Agent.TempDirectory)
         continueOnError: true
         timeoutInMinutes: 5
         env:

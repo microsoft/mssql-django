@@ -1,9 +1,11 @@
 """Post a sticky code coverage comment on a GitHub pull request from Azure Pipelines.
 
-Run by the Coverage_Comment job in azure-pipelines.yml. It reads the Cobertura
-report from the Linux test leg and the git history of the checkout; it never
-imports or runs code from the pull request. It uses only the standard library,
-plus the pinned diff-cover CLI and openssl.
+Run by the Coverage_Comment job in azure-pipelines.yml. The job runs the copy of
+this script from the target branch (HEAD^1), never the pull request's copy, with
+`python -I` from a temp directory. It renders the comment first without secrets
+(Cobertura report plus diff-cover over git history), then posts it in a separate
+step with --post-body. It uses only the standard library, plus the pinned
+diff-cover CLI and openssl.
 
 GitHub access goes through a GitHub App: the script signs an app JWT with the
 private key, then requests an installation token limited to one repository and
@@ -290,39 +292,51 @@ def post_sticky_comment(repo_slug, pr, body, build_id, app_id, pem):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--coverage", required=True, help="Cobertura coverage.xml from the test leg")
+    parser.add_argument("--coverage", help="Cobertura coverage.xml from the test leg (render mode)")
     parser.add_argument("--repo", required=True, help="owner/name of the GitHub repository")
     parser.add_argument("--pr", required=True, help="pull request number")
-    parser.add_argument("--build-url", required=True, help="Azure DevOps build results URL")
+    parser.add_argument("--build-url", help="Azure DevOps build results URL (render mode)")
     parser.add_argument("--build-id", required=True, type=int, help="Azure DevOps build ID")
-    parser.add_argument("--head-sha", required=True, help="PR head commit SHA")
+    parser.add_argument("--head-sha", help="PR head commit SHA (render mode)")
     parser.add_argument("--project", default="mssql-django")
     parser.add_argument("--compare-branch", default="HEAD^1",
                         help="On a PR build HEAD is the merge commit, so HEAD^1 is the target branch tip.")
     parser.add_argument("--output", help="also write the rendered comment to this file")
     parser.add_argument("--dry-run", action="store_true", help="render the comment without calling GitHub")
+    parser.add_argument("--post-body",
+                        help="post this already rendered comment instead of rendering one; "
+                             "the pipeline renders without secrets, then posts in a separate step")
     args = parser.parse_args()
 
-    if not os.path.isfile(args.coverage):
-        warn(f"{args.coverage} not found (did the coverage leg fail?); skipping the coverage comment.")
-        return 0
+    if args.post_body:
+        if not os.path.isfile(args.post_body):
+            warn(f"{args.post_body} not found (rendering failed?); skipping the coverage comment.")
+            return 0
+        with open(args.post_body, encoding="utf-8") as f:
+            body = f.read()
+    else:
+        if not (args.coverage and args.build_url and args.head_sha):
+            parser.error("--coverage, --build-url and --head-sha are required unless --post-body is given")
+        if not os.path.isfile(args.coverage):
+            warn(f"{args.coverage} not found (did the coverage leg fail?); skipping the coverage comment.")
+            return 0
 
-    with tempfile.TemporaryDirectory() as workdir:
-        coverage_xml = os.path.join(workdir, "coverage.xml")
-        root = normalize_coverage(args.coverage, coverage_xml)
-        overall_pct, covered, total = overall_stats(root)
-        patch_pct, patch_summary = patch_coverage(coverage_xml, args.compare_branch, workdir)
+        with tempfile.TemporaryDirectory() as workdir:
+            coverage_xml = os.path.join(workdir, "coverage.xml")
+            root = normalize_coverage(args.coverage, coverage_xml)
+            overall_pct, covered, total = overall_stats(root)
+            patch_pct, patch_summary = patch_coverage(coverage_xml, args.compare_branch, workdir)
 
-    marker = f"{MARKER}\n<!-- ado-coverage-build: {args.build_id} sha: {args.head_sha} -->"
-    body = render_comment(marker, args.project, patch_pct, overall_pct, covered, total,
-                          patch_summary, lowest_coverage_files(root), args.build_url)
-    print(f"Diff coverage: {patch_pct}; overall coverage: {overall_pct} ({covered}/{total} lines)")
-    if args.output:
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(body)
+        marker = f"{MARKER}\n<!-- ado-coverage-build: {args.build_id} sha: {args.head_sha} -->"
+        body = render_comment(marker, args.project, patch_pct, overall_pct, covered, total,
+                              patch_summary, lowest_coverage_files(root), args.build_url)
+        print(f"Diff coverage: {patch_pct}; overall coverage: {overall_pct} ({covered}/{total} lines)")
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as f:
+                f.write(body)
 
-    if args.dry_run:
-        return 0
+        if args.dry_run:
+            return 0
 
     app_id = os.environ.get("GITHUB_APP_ID", "")
     raw_key = os.environ.get("GITHUB_APP_PRIVATE_KEY", "")
