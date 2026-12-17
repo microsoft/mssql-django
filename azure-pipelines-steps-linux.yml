@@ -157,3 +157,32 @@ steps:
       testResultsFormat: 'JUnit'
       testResultsFiles: 'django/result.xml'
       testRunTitle: 'junit-$(Agent.OS)-$(Agent.OSArchitecture)-$(tox.env)'
+
+  - script: |
+      set -eu
+      if [[ -z "${CODECOV_TOKEN:-}" || "$CODECOV_TOKEN" == '$('* ]]; then
+        echo "##vso[task.logissue type=error]Set CODECOV_TOKEN as a secret in the Azure DevOps pipeline."
+        exit 1
+      fi
+
+      cd "$AGENT_TEMPDIRECTORY"
+      curl --fail --silent --show-error --location --output codecov \
+        https://cli.codecov.io/v11.3.2/linux/codecov
+      echo '8e1bfb71661378530f6ea21e82b414095899e565cbb4cf555c613064be17b973  codecov' | sha256sum --check
+      chmod +x codecov
+
+      cd "$BUILD_SOURCESDIRECTORY"
+      "$AGENT_TEMPDIRECTORY/codecov" --verbose upload-process --fail-on-error \
+        -t "$CODECOV_TOKEN" --disable-search -f django/coverage.xml -F "$BUILD_DEFINITIONNAME"
+    displayName: Upload coverage to Codecov
+    # Fork PR jobs do not receive pipeline secrets.
+    condition: |
+      and(succeeded(),
+          eq(variables['tox.env'], 'py314-django61'),
+          eq(variables['Build.DefinitionName'], 'MSSQL-Django-PR-Validation'),
+          or(and(eq(variables['Build.Reason'], 'PullRequest'),
+                 eq(variables['System.PullRequest.IsFork'], 'False')),
+             and(in(variables['Build.Reason'], 'IndividualCI', 'BatchedCI'),
+                 eq(variables['Build.SourceBranch'], 'refs/heads/dev'))))
+    env:
+      CODECOV_TOKEN: $(CODECOV_TOKEN)

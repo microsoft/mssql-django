@@ -1,0 +1,17 @@
+coverage:
+  status:
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        informational: true
+
+comment:
+  layout: "header, diff, files"
+  behavior: default
+  require_head: true
+
+# coverage.py reports absolute filenames from the Linux Azure Pipelines agent.
+fixes:
+  - ".*/_work/[0-9]+/s/mssql/::mssql/"
