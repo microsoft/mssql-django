@@ -34,7 +34,18 @@ MAX_BODY = 60000
 AGENT_PREFIX_RE = re.compile(r"^(?:.*?/_work/\d+/s/|/home/vsts/work/\d+/s/|[A-Za-z]:[\\/].*?[\\/]s[\\/])")
 
 
+def safe(text):
+    """Neutralize Azure agent logging commands in text derived from PR-controlled data.
+
+    The agent treats any stdout line containing ##vso[ as a command (for example
+    task.prependpath), and coverage.xml and diff-cover output come from the PR's test run.
+    """
+    return str(text).replace("##", "# #")
+
+
 def warn(message):
+    # A newline would let the rest of the message start a new, unescaped line.
+    message = " ".join(safe(message).splitlines())
     print(f"##vso[task.logissue type=warning]{message}")
 
 
@@ -83,7 +94,7 @@ def patch_coverage(coverage_xml, compare_branch, workdir):
          "--json-report", json_path, "--markdown-report", md_path],
         capture_output=True, text=True, timeout=300,
     )
-    print(result.stdout)
+    print(safe(result.stdout))
     if result.returncode != 0 or not os.path.isfile(json_path):
         warn(f"diff-cover failed (exit {result.returncode}): {result.stderr.strip()[:500]}")
         return "N/A", "Patch coverage report could not be generated."
@@ -330,7 +341,7 @@ def main():
         marker = f"{MARKER}\n<!-- ado-coverage-build: {args.build_id} sha: {args.head_sha} -->"
         body = render_comment(marker, args.project, patch_pct, overall_pct, covered, total,
                               patch_summary, lowest_coverage_files(root), args.build_url)
-        print(f"Diff coverage: {patch_pct}; overall coverage: {overall_pct} ({covered}/{total} lines)")
+        print(safe(f"Diff coverage: {patch_pct}; overall coverage: {overall_pct} ({covered}/{total} lines)"))
         if args.output:
             with open(args.output, "w", encoding="utf-8") as f:
                 f.write(body)

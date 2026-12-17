@@ -180,6 +180,12 @@ jobs:
             --head-sha "$(System.PullRequest.SourceCommitId)" \
             --build-url "$(System.CollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
         displayName: Render coverage comment
+        # coverage.xml and diff-cover output come from the PR's test run. Block
+        # agent commands such as task.prependpath or task.setvariable here so
+        # nothing printed can change what the post step runs.
+        target:
+          commands: restricted
+          settableVariables: none
         continueOnError: true
         timeoutInMinutes: 5
 
