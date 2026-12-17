@@ -143,8 +143,33 @@ extends:
                     cd "$(Build.SourcesDirectory)"
                     python -m pip install --upgrade pip build
                     python -m build
+                    python - <<'PY'
+                    from pathlib import Path, PurePosixPath
+                    from tarfile import open as open_tar
+                    from zipfile import ZipFile
+
+                    dist = Path("dist")
+                    forbidden = {"eng", ".github", ".devfoundry"}
+                    wheels = sorted(dist.glob("*.whl"))
+                    sdists = sorted(dist.glob("*.tar.gz"))
+                    if len(wheels) != 1 or len(sdists) != 1:
+                        raise SystemExit("Expected exactly one wheel and one source distribution.")
+
+                    def check(archive, names, strip_root=False):
+                        for name in names:
+                            parts = PurePosixPath(name).parts
+                            if strip_root:
+                                parts = parts[1:]
+                            if forbidden.intersection(parts):
+                                raise SystemExit(f"{archive.name} contains repository-only files: {name}")
+
+                    with ZipFile(wheels[0]) as wheel:
+                        check(wheels[0], wheel.namelist())
+                    with open_tar(sdists[0], "r:gz") as sdist:
+                        check(sdists[0], sdist.getnames(), strip_root=True)
+                    PY
                     mkdir -p "$(Build.SourcesDirectory)/out/dist"
-                    cp -v "$(Build.SourcesDirectory)"/dist/* "$(Build.SourcesDirectory)/out/dist/"
+                    cp -v dist/*.whl dist/*.tar.gz "$(Build.SourcesDirectory)/out/dist/"
                     echo "=== packaged artifacts ==="
                     ls -la "$(Build.SourcesDirectory)/out/dist"
 
