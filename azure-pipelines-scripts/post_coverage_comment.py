@@ -2,24 +2,24 @@
 
 Run by the Coverage_Comment job in azure-pipelines.yml. The job runs the copy of
 this script from the target branch (HEAD^1), never the pull request's copy, with
-`python -I` from a temp directory. It renders the comment first without secrets
+`python -I` from a temp directory. It renders the comment first without the token
 (Cobertura report plus diff-cover over git history), then posts it in a separate
 step with --post-body. It uses only the standard library, plus the pinned
-diff-cover CLI and openssl.
+diff-cover CLI.
 
-GitHub access goes through a GitHub App: the script signs an app JWT with the
-private key, then requests an installation token limited to one repository and
-to pull_requests: write. The token is never printed and is revoked at the end.
+GitHub access uses the Azure Pipelines checkout token (the Azure Pipelines GitHub
+App's installation token, so comments appear as azure-pipelines[bot]). The job
+moves it from the git config into a mode-600 file that only the post step reads;
+the script never prints it. Fork builds get a read-only token, so posting fails
+with 403 and the script skips with a warning.
 """
 import argparse
-import base64
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
-import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -184,50 +184,20 @@ def render_comment(marker, project, patch_pct, overall_pct, covered, total, patc
     return body
 
 
-def is_unset(value):
-    # An undefined pipeline variable reaches the script as the literal "$(NAME)".
-    return not value or not value.strip() or value.strip().startswith("$(")
+BOT_LOGIN = "azure-pipelines[bot]"
 
 
-def normalize_pem(raw):
-    """Accept the key as PEM (newlines kept, flattened to spaces, or escaped as \\n) or base64 of the PEM."""
-    raw = raw.strip()
-    if "-----BEGIN" not in raw:
-        try:
-            raw = base64.b64decode(re.sub(r"\s+", "", raw), validate=True).decode("ascii")
-        except ValueError:
-            raise ValueError("GITHUB_APP_PRIVATE_KEY is not a PEM private key or base64 of one.") from None
-    match = re.search(r"-----BEGIN ([A-Z ]+)-----(.*?)-----END \1-----", raw, re.S)
-    if not match:
-        raise ValueError("GITHUB_APP_PRIVATE_KEY is not a PEM private key.")
-    body = re.sub(r"\\n|\s+", "", match.group(2))
-    lines = "\n".join(body[i:i + 64] for i in range(0, len(body), 64))
-    return f"-----BEGIN {match.group(1)}-----\n{lines}\n-----END {match.group(1)}-----\n"
+class GitHubError(RuntimeError):
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
 
 
-def b64url(data):
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def make_app_jwt(app_id, pem):
-    now = int(time.time())
-    header = {"alg": "RS256", "typ": "JWT"}
-    payload = {"iat": now - 60, "exp": now + 540, "iss": int(app_id) if app_id.isdigit() else app_id}
-    signing_input = ".".join(
-        b64url(json.dumps(part, separators=(",", ":")).encode()) for part in (header, payload)
-    )
-    with tempfile.TemporaryDirectory() as tmp:
-        key_path = os.path.join(tmp, "app-key.pem")
-        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(pem)
-        result = subprocess.run(
-            ["openssl", "dgst", "-sha256", "-sign", key_path],
-            input=signing_input.encode(), capture_output=True, timeout=30,
-        )
-    if result.returncode != 0:
-        raise RuntimeError("openssl could not sign the GitHub App JWT; check GITHUB_APP_PRIVATE_KEY.")
-    return f"{signing_input}.{b64url(result.stdout)}"
+def read_token(path):
+    if not path or not os.path.isfile(path):
+        return ""
+    with open(path, encoding="utf-8") as f:
+        return f.read().strip()
 
 
 def github(method, path, credential, body=None):
@@ -247,19 +217,21 @@ def github(method, path, credential, body=None):
             detail = json.loads(e.read()).get("message", "")
         except Exception:
             detail = ""
-        raise RuntimeError(f"GitHub {method} {path.split('?')[0]} failed: HTTP {e.code} {detail}") from None
+        raise GitHubError(f"GitHub {method} {path.split('?')[0]} failed: HTTP {e.code} {detail}", e.code) from None
     return json.loads(raw) if raw else None
 
 
-def find_sticky_comments(owner, repo, pr, token, bot_login):
-    """Return this app's coverage comments on the PR, oldest first."""
+def find_sticky_comments(owner, repo, pr, token):
+    """Return the pipeline's coverage comments on the PR, oldest first."""
     matches = []
     page = 1
     while True:
         comments = github("GET", f"/repos/{owner}/{repo}/issues/{pr}/comments?per_page=100&page={page}", token)
         matches.extend(
             c for c in comments
-            if MARKER in (c.get("body") or "") and (c.get("user") or {}).get("login") == bot_login
+            if (c.get("user") or {}).get("login") == BOT_LOGIN
+            and MARKER in (c.get("body") or "")
+            and MARKER_BUILD_RE.search(c.get("body") or "")
         )
         if len(comments) < 100:
             return sorted(matches, key=lambda c: c["id"])
@@ -271,37 +243,24 @@ def comment_build_id(comment):
     return int(match.group(1)) if match else 0
 
 
-def post_sticky_comment(repo_slug, pr, body, build_id, app_id, pem):
+def post_sticky_comment(repo_slug, pr, body, build_id, token):
     owner, repo = repo_slug.split("/", 1)
-    app_jwt = make_app_jwt(app_id, pem)
-    bot_login = f"{github('GET', '/app', app_jwt)['slug']}[bot]"
-    installation = github("GET", f"/repos/{owner}/{repo}/installation", app_jwt)
-    token = github(
-        "POST", f"/app/installations/{installation['id']}/access_tokens", app_jwt,
-        {"repositories": [repo], "permissions": {"pull_requests": "write"}},
-    )["token"]
-    try:
-        comments = find_sticky_comments(owner, repo, pr, token, bot_login)
-        if comments:
-            newest_build = max(comment_build_id(c) for c in comments)
-            if newest_build > build_id:
-                print(f"A coverage comment already shows newer build {newest_build}; "
-                      f"not overwriting it with build {build_id}.")
-                return
-            keep, extras = comments[0], comments[1:]
-            github("PATCH", f"/repos/{owner}/{repo}/issues/comments/{keep['id']}", token, {"body": body})
-            print(f"Updated coverage comment {keep['id']} on {repo_slug}#{pr}.")
-            for extra in extras:
-                github("DELETE", f"/repos/{owner}/{repo}/issues/comments/{extra['id']}", token)
-                print(f"Deleted duplicate coverage comment {extra['id']}.")
-        else:
-            created = github("POST", f"/repos/{owner}/{repo}/issues/{pr}/comments", token, {"body": body})
-            print(f"Posted coverage comment {created['id']} on {repo_slug}#{pr}.")
-    finally:
-        try:
-            github("DELETE", "/installation/token", token)
-        except Exception:
-            pass
+    comments = find_sticky_comments(owner, repo, pr, token)
+    if comments:
+        newest_build = max(comment_build_id(c) for c in comments)
+        if newest_build > build_id:
+            print(f"A coverage comment already shows newer build {newest_build}; "
+                  f"not overwriting it with build {build_id}.")
+            return
+        keep, extras = comments[0], comments[1:]
+        github("PATCH", f"/repos/{owner}/{repo}/issues/comments/{keep['id']}", token, {"body": body})
+        print(f"Updated coverage comment {keep['id']} on {repo_slug}#{pr}.")
+        for extra in extras:
+            github("DELETE", f"/repos/{owner}/{repo}/issues/comments/{extra['id']}", token)
+            print(f"Deleted duplicate coverage comment {extra['id']}.")
+    else:
+        created = github("POST", f"/repos/{owner}/{repo}/issues/{pr}/comments", token, {"body": body})
+        print(f"Posted coverage comment {created['id']} on {repo_slug}#{pr}.")
 
 
 def main():
@@ -319,7 +278,9 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="render the comment without calling GitHub")
     parser.add_argument("--post-body",
                         help="post this already rendered comment instead of rendering one; "
-                             "the pipeline renders without secrets, then posts in a separate step")
+                             "the pipeline renders without the token, then posts in a separate step")
+    parser.add_argument("--token-file",
+                        help="file holding the GitHub token taken from the pipeline checkout")
     args = parser.parse_args()
 
     if args.post_body:
@@ -352,15 +313,20 @@ def main():
         if args.dry_run:
             return 0
 
-    app_id = os.environ.get("GITHUB_APP_ID", "")
-    raw_key = os.environ.get("GITHUB_APP_PRIVATE_KEY", "")
-    if is_unset(app_id) or is_unset(raw_key):
-        warn("GITHUB_APP_ID or GITHUB_APP_PRIVATE_KEY is not set for this build; skipping the coverage comment.")
+    token = read_token(args.token_file)
+    if not token:
+        warn("No GitHub token was passed from the checkout; skipping the coverage comment.")
         return 0
 
-    # The comment is informational: a GitHub error, timeout or bad key must not fail PR validation.
+    # The comment is informational: a GitHub error or timeout must not fail PR validation.
     try:
-        post_sticky_comment(args.repo, args.pr, body, args.build_id, app_id.strip(), normalize_pem(raw_key))
+        post_sticky_comment(args.repo, args.pr, body, args.build_id, token)
+    except GitHubError as e:
+        if e.status in (401, 403, 404):
+            warn(f"The pipeline's GitHub token can't comment on this PR (fork build or missing "
+                 f"permission); skipping the coverage comment. {e}")
+        else:
+            warn(f"Could not post the coverage comment: {e}")
     except Exception as e:
         warn(f"Could not post the coverage comment: {type(e).__name__}: {e}")
     return 0

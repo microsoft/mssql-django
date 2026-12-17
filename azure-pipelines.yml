@@ -112,14 +112,15 @@ jobs:
     steps:
       - template: azure-pipelines-steps-linux.yml
 
-  # Posts one sticky coverage comment on same-repo PRs through a GitHub App.
+  # Posts one sticky coverage comment on same-repo PRs as azure-pipelines[bot],
+  # using the pipeline's own GitHub checkout token; no secret is needed.
   # This job runs no code from the PR: it uses post_coverage_comment.py from
   # the target branch (HEAD^1), runs Python with -I from a temp directory so
   # nothing in the checkout can be imported, and only reads coverage.xml and
-  # git history. Rendering (diff-cover) runs without secrets; only the final
-  # post step maps the app secrets. ADO withholds secrets from fork builds, so
-  # the post step skips with a warning there. It is informational, so its
-  # failures never fail PR validation.
+  # git history. The token is moved out of the git config into a mode-600 file
+  # before anything else runs, and only the post step reads it. Fork builds
+  # get a read-only token, so posting skips with a warning there. It is
+  # informational, so its failures never fail PR validation.
   - job: Coverage_Comment
     displayName: Post coverage comment on PR
     dependsOn: Linux_Core
@@ -138,6 +139,35 @@ jobs:
       # HEAD is refs/pull/N/merge; depth 2 also fetches HEAD^1, the target branch tip.
       - checkout: self
         fetchDepth: 2
+        persistCredentials: true
+
+      # Take the checkout token out of the git config so later steps (diff-cover
+      # in the render step) can't use it through git. Only the post step reads
+      # the file. The token is never printed.
+      - script: |
+          set -u
+          umask 077
+          token_file="$AGENT_TEMPDIRECTORY/github-token"
+          rm -f "$token_file"
+          header="$(git config --get 'http.https://github.com/microsoft/mssql-django.extraheader' || true)"
+          for key in $(git config --name-only --get-regexp '^http\..*\.extraheader$' || true); do
+            git config --unset-all "$key"
+          done
+          case "$header" in
+            [Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]:\ [Bb][Aa][Ss][Ii][Cc]\ *) ;;
+            *) echo "##vso[task.logissue type=warning]No GitHub token in the checkout config; the coverage comment will be skipped."
+               exit 0 ;;
+          esac
+          creds="$(printf '%s' "${header##* }" | base64 -d 2>/dev/null || true)"
+          token="${creds#x-access-token:}"
+          if [ -z "$token" ] || [ "$token" = "$creds" ]; then
+            echo "##vso[task.logissue type=warning]Could not read the GitHub token from the checkout config; the coverage comment will be skipped."
+            exit 0
+          fi
+          echo "##vso[task.setsecret]$token"
+          printf '%s' "$token" > "$token_file"
+        displayName: Move GitHub token out of the checkout
+        continueOnError: true
 
       - script: |
           if git cat-file -e HEAD^1:azure-pipelines-scripts/post_coverage_comment.py 2>/dev/null; then
@@ -194,14 +224,21 @@ jobs:
           body="$AGENT_TEMPDIRECTORY/coverage-comment.md"
           [ -f "$script" ] && [ -f "$body" ] || exit 0
           python -I "$script" --post-body "$body" --repo microsoft/mssql-django \
-            --pr "$(System.PullRequest.PullRequestNumber)" --build-id "$(Build.BuildId)"
+            --pr "$(System.PullRequest.PullRequestNumber)" --build-id "$(Build.BuildId)" \
+            --token-file "$AGENT_TEMPDIRECTORY/github-token"
         displayName: Post coverage comment
         workingDirectory: $(Agent.TempDirectory)
         continueOnError: true
         timeoutInMinutes: 5
-        env:
-          GITHUB_APP_ID: $(GITHUB_APP_ID)
-          GITHUB_APP_PRIVATE_KEY: $(GITHUB_APP_PRIVATE_KEY)
+
+      - script: |
+          rm -f "$AGENT_TEMPDIRECTORY/github-token"
+          for key in $(git config --name-only --get-regexp '^http\..*\.extraheader$' || true); do
+            git config --unset-all "$key"
+          done
+        displayName: Remove GitHub token
+        condition: always()
+        continueOnError: true
 
   - job: Linux_MssqlPython
     displayName: Linux (mssql-python, nightly)
