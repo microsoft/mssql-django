@@ -6,6 +6,9 @@ All notable user-facing changes to mssql-django are documented in this file.
 
 ### Fixed
 
+- Honored the per-database `TIME_ZONE` when adapting aware datetimes with
+  `USE_TZ=True`, keeping reads and writes consistent for databases that store
+  local time ([#371]).
 - Preserved structured `Meta.indexes` and conditional/covering
   `UniqueConstraint` definitions - including their positional expressions -
   across `RenameField`-plus-`AlterField` migrations (split or combined),
