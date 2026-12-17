@@ -444,7 +444,9 @@ class DatabaseOperations(BaseDatabaseOperations):
         NotImplementedError exception can be raised.
         """
         match_option = {'iregex': 0, 'regex': 1}[lookup_type]
-        return "dbo.REGEXP_LIKE(%%s, %%s, %s)=1" % (match_option,)
+        # REGEXP_LIKE compiles patterns with IgnorePatternWhitespace; the (?-x)
+        # inline option restores literal whitespace and '#' matching.
+        return "dbo.REGEXP_LIKE(%%s, N'(?-x)' + %%s, %s)=1" % (match_option,)
 
     def limit_offset_sql(self, low_mark, high_mark):
         """Return LIMIT/OFFSET SQL clause."""
