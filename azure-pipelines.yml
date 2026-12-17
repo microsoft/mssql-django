@@ -164,7 +164,8 @@ jobs:
             exit 0
           fi
           printf '%s' "$token" > "$token_file"
-          if ! chmod 600 "$token_file"; then
+          if ! chmod 600 "$token_file" ||
+             [ "$(stat -c '%a' "$token_file" 2>/dev/null || true)" != 600 ]; then
             rm -f "$token_file"
             echo "##vso[task.logissue type=warning]Could not secure the checkout token file; the coverage comment will be skipped."
             exit 0
