@@ -29,6 +29,8 @@ All notable user-facing changes to mssql-django are documented in this file.
   schema (`db_table = "[schema].[table]"`), which failed with "'<column>' is
   not a constraint" because the default constraint was looked up by the
   unqualified table name ([#402]).
+- Allowed mssql-python connections to start without the unixODBC driver
+  manager when pyodbc is not selected ([#621]).
 
 ## [2.0.0] - 2026-09-18
 
@@ -189,4 +191,5 @@ All notable user-facing changes to mssql-django are documented in this file.
 [#605]: https://github.com/microsoft/mssql-django/pull/605
 [#609]: https://github.com/microsoft/mssql-django/pull/609
 [#613]: https://github.com/microsoft/mssql-django/pull/613
+[#621]: https://github.com/microsoft/mssql-django/pull/621
 [#627]: https://github.com/microsoft/mssql-django/pull/627
