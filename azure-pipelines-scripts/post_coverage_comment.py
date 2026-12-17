@@ -193,7 +193,10 @@ def normalize_pem(raw):
     """Accept the key as PEM (newlines kept, flattened to spaces, or escaped as \\n) or base64 of the PEM."""
     raw = raw.strip()
     if "-----BEGIN" not in raw:
-        raw = base64.b64decode(raw).decode("ascii")
+        try:
+            raw = base64.b64decode(re.sub(r"\s+", "", raw), validate=True).decode("ascii")
+        except ValueError:
+            raise ValueError("GITHUB_APP_PRIVATE_KEY is not a PEM private key or base64 of one.") from None
     match = re.search(r"-----BEGIN ([A-Z ]+)-----(.*?)-----END \1-----", raw, re.S)
     if not match:
         raise ValueError("GITHUB_APP_PRIVATE_KEY is not a PEM private key.")
