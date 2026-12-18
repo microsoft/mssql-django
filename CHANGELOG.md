@@ -25,6 +25,8 @@ All notable user-facing changes to mssql-django are documented in this file.
   children, when widening a referenced primary key or changing the type of a
   unique `to_field` target, which now also widens its referencing columns
   ([#627]).
+- Fixed `Replace()` failing on databases whose name or default collation is
+  longer than 30 characters ([#423]).
 - Allowed mssql-python connections to start without the unixODBC driver
   manager when pyodbc is not selected ([#621]).
 
@@ -144,6 +146,7 @@ All notable user-facing changes to mssql-django are documented in this file.
 [1.7.2]: https://github.com/microsoft/mssql-django/releases/tag/1.7.2
 [1.7.1]: https://github.com/microsoft/mssql-django/releases/tag/1.7.1
 [1.7.0]: https://github.com/microsoft/mssql-django/releases/tag/1.7
+[#423]: https://github.com/microsoft/mssql-django/issues/423
 [#462]: https://github.com/microsoft/mssql-django/pull/462
 [#465]: https://github.com/microsoft/mssql-django/pull/465
 [#484]: https://github.com/microsoft/mssql-django/pull/484
