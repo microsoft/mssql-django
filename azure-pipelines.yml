@@ -112,6 +112,151 @@ jobs:
     steps:
       - template: azure-pipelines-steps-linux.yml
 
+  # Posts one sticky coverage comment on same-repo PRs as azure-pipelines[bot],
+  # using the pipeline's own GitHub checkout token; no secret is needed.
+  # Use post_coverage_comment.py from the target branch (HEAD^1), or the
+  # pinned rollout copy on PR #647 before the script lands. Run Python with
+  # -I so nothing in the checkout can be imported. The token is moved out of
+  # the git config into a mode-600 file
+  # before anything else runs, and only the post step reads it. Fork builds
+  # get a read-only token, so posting skips with a warning there. It is
+  # informational, so its failures never fail PR validation.
+  - job: Coverage_Comment
+    displayName: Post coverage comment on PR
+    dependsOn: Linux_Core
+    condition: |
+      and(not(canceled()),
+          eq(variables['Build.Reason'], 'PullRequest'),
+          eq(variables['System.PullRequest.IsFork'], 'False'))
+    continueOnError: true
+    timeoutInMinutes: 15
+    pool:
+      name: Django-1ES-pool
+      demands:
+      - imageOverride -equals Ubuntu22.04-AzurePipelines
+
+    steps:
+      # HEAD is refs/pull/N/merge; depth 2 also fetches HEAD^1, the target branch tip.
+      - checkout: self
+        fetchDepth: 2
+        persistCredentials: true
+
+      # Take the checkout token out of the git config so later steps (diff-cover
+      # in the render step) can't use it through git. Only the post step reads
+      # the file. The token is never printed.
+      - script: |
+          set -u
+          umask 077
+          token_file="$AGENT_TEMPDIRECTORY/github-token"
+          rm -f "$token_file"
+          extraheader='http.https://github.com/microsoft/mssql-django.extraheader'
+          header="$(git config --local --get "$extraheader" || true)"
+          git config --local --unset-all "$extraheader" || true
+          case "$header" in
+            [Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]:\ [Bb][Aa][Ss][Ii][Cc]\ *) ;;
+            *) echo "##vso[task.logissue type=warning]No GitHub token in the checkout config; the coverage comment will be skipped."
+               exit 0 ;;
+          esac
+          creds="$(printf '%s' "${header##* }" | base64 -d 2>/dev/null || true)"
+          token="${creds#x-access-token:}"
+          if [ -z "$token" ] || [ "$token" = "$creds" ]; then
+            echo "##vso[task.logissue type=warning]Could not read the GitHub token from the checkout config; the coverage comment will be skipped."
+            exit 0
+          fi
+          printf '%s' "$token" > "$token_file"
+          if ! chmod 600 "$token_file" ||
+             [ "$(stat -c '%a' "$token_file" 2>/dev/null || true)" != 600 ]; then
+            rm -f "$token_file"
+            echo "##vso[task.logissue type=warning]Could not secure the checkout token file; the coverage comment will be skipped."
+            exit 0
+          fi
+          echo "Verified checkout token file mode is 600."
+        displayName: Move GitHub token out of the checkout
+        continueOnError: true
+
+      - script: |
+          set -eu
+          path=azure-pipelines-scripts/post_coverage_comment.py
+          script="$AGENT_TEMPDIRECTORY/post_coverage_comment.py"
+          rm -f "$script"
+          if git cat-file -e "HEAD^1:$path" 2>/dev/null; then
+            ref="HEAD^1:$path"
+          elif [ "$PR_NUMBER" = 647 ] &&
+               [ "$(git rev-parse --verify "HEAD^2:$path" 2>/dev/null || true)" = 6921f0807ccc14b1eb1170e3814c96ae437298aa ]; then
+            ref="HEAD^2:$path"
+            echo "##vso[task.logissue type=warning]Target branch has no coverage script; using the pinned rollout copy from PR #647."
+          else
+            echo "##vso[task.logissue type=warning]No trusted coverage script is available; skipping the coverage comment."
+            exit 0
+          fi
+          git cat-file blob "$ref" > "$script.tmp"
+          mv "$script.tmp" "$script"
+        displayName: Load trusted coverage comment script
+        env:
+          PR_NUMBER: $(System.PullRequest.PullRequestNumber)
+        continueOnError: true
+
+      - task: UsePythonVersion@0
+        inputs:
+          versionSpec: '3.12'
+        displayName: Use Python 3.12
+
+      - task: DownloadPipelineArtifact@2
+        displayName: Download coverage.xml
+        continueOnError: true
+        inputs:
+          buildType: current
+          artifactName: coverage-xml
+          targetPath: $(Agent.TempDirectory)/coverage
+
+      - script: python -I -m pip install --disable-pip-version-check --no-input diff-cover==12.0.0
+        displayName: Install diff-cover
+        workingDirectory: $(Agent.TempDirectory)
+        continueOnError: true
+        timeoutInMinutes: 5
+
+      # Runs in the checkout because diff-cover reads git history; no secrets here.
+      - script: |
+          script="$AGENT_TEMPDIRECTORY/post_coverage_comment.py"
+          [ -f "$script" ] || exit 0
+          python -I "$script" --dry-run \
+            --coverage "$AGENT_TEMPDIRECTORY/coverage/coverage.xml" \
+            --output "$AGENT_TEMPDIRECTORY/coverage-comment.md" \
+            --repo microsoft/mssql-django \
+            --pr "$(System.PullRequest.PullRequestNumber)" \
+            --build-id "$(Build.BuildId)" \
+            --head-sha "$(System.PullRequest.SourceCommitId)" \
+            --build-url "$(System.CollectionUri)$(System.TeamProject)/_build/results?buildId=$(Build.BuildId)"
+        displayName: Render coverage comment
+        # coverage.xml and diff-cover output come from the PR's test run. Block
+        # agent commands such as task.prependpath or task.setvariable here so
+        # nothing printed can change what the post step runs.
+        target:
+          commands: restricted
+          settableVariables: none
+        continueOnError: true
+        timeoutInMinutes: 5
+
+      - script: |
+          script="$AGENT_TEMPDIRECTORY/post_coverage_comment.py"
+          body="$AGENT_TEMPDIRECTORY/coverage-comment.md"
+          [ -f "$script" ] && [ -f "$body" ] || exit 0
+          python -I "$script" --post-body "$body" --repo microsoft/mssql-django \
+            --pr "$(System.PullRequest.PullRequestNumber)" --build-id "$(Build.BuildId)" \
+            --token-file "$AGENT_TEMPDIRECTORY/github-token"
+        displayName: Post coverage comment
+        workingDirectory: $(Agent.TempDirectory)
+        continueOnError: true
+        timeoutInMinutes: 5
+
+      - script: |
+          rm -f "$AGENT_TEMPDIRECTORY/github-token"
+          git config --local --unset-all \
+            'http.https://github.com/microsoft/mssql-django.extraheader' || true
+        displayName: Remove GitHub token
+        condition: always()
+        continueOnError: true
+
   - job: Linux_MssqlPython
     displayName: Linux (mssql-python, nightly)
     condition: or(eq(variables['Build.Reason'], 'Schedule'), eq(variables['Build.Reason'], 'Manual'))

@@ -157,3 +157,17 @@ steps:
       testResultsFormat: 'JUnit'
       testResultsFiles: 'django/result.xml'
       testRunTitle: 'junit-$(Agent.OS)-$(Agent.OSArchitecture)-$(tox.env)'
+
+  # Hand the same report to the Coverage_Comment job in azure-pipelines.yml.
+  - task: PublishPipelineArtifact@1
+    displayName: Publish coverage.xml for the PR comment
+    condition: |
+      and(succeeded(),
+          eq(variables['tox.env'], 'py314-django61'),
+          eq(variables['Build.Reason'], 'PullRequest'),
+          eq(variables['System.PullRequest.IsFork'], 'False'))
+    # Informational: an artifact upload failure must not fail PR validation.
+    continueOnError: true
+    inputs:
+      targetPath: 'django/coverage.xml'
+      artifact: 'coverage-xml'
