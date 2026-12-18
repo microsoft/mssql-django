@@ -114,10 +114,10 @@ jobs:
 
   # Posts one sticky coverage comment on same-repo PRs as azure-pipelines[bot],
   # using the pipeline's own GitHub checkout token; no secret is needed.
-  # This job runs no code from the PR: it uses post_coverage_comment.py from
-  # the target branch (HEAD^1), runs Python with -I from a temp directory so
-  # nothing in the checkout can be imported, and only reads coverage.xml and
-  # git history. The token is moved out of the git config into a mode-600 file
+  # Use post_coverage_comment.py from the target branch (HEAD^1), or the
+  # pinned rollout copy on PR #647 before the script lands. Run Python with
+  # -I so nothing in the checkout can be imported. The token is moved out of
+  # the git config into a mode-600 file
   # before anything else runs, and only the post step reads it. Fork builds
   # get a read-only token, so posting skips with a warning there. It is
   # informational, so its failures never fail PR validation.
@@ -170,16 +170,30 @@ jobs:
             echo "##vso[task.logissue type=warning]Could not secure the checkout token file; the coverage comment will be skipped."
             exit 0
           fi
+          echo "Verified checkout token file mode is 600."
         displayName: Move GitHub token out of the checkout
         continueOnError: true
 
       - script: |
-          if git cat-file -e HEAD^1:azure-pipelines-scripts/post_coverage_comment.py 2>/dev/null; then
-            git show HEAD^1:azure-pipelines-scripts/post_coverage_comment.py > "$AGENT_TEMPDIRECTORY/post_coverage_comment.py"
+          set -eu
+          path=azure-pipelines-scripts/post_coverage_comment.py
+          script="$AGENT_TEMPDIRECTORY/post_coverage_comment.py"
+          rm -f "$script"
+          if git cat-file -e "HEAD^1:$path" 2>/dev/null; then
+            ref="HEAD^1:$path"
+          elif [ "$PR_NUMBER" = 647 ] &&
+               [ "$(git rev-parse --verify "HEAD^2:$path" 2>/dev/null || true)" = 6921f0807ccc14b1eb1170e3814c96ae437298aa ]; then
+            ref="HEAD^2:$path"
+            echo "##vso[task.logissue type=warning]Target branch has no coverage script; using the pinned rollout copy from PR #647."
           else
-            echo "##vso[task.logissue type=warning]post_coverage_comment.py is not on the target branch yet; skipping the coverage comment."
+            echo "##vso[task.logissue type=warning]No trusted coverage script is available; skipping the coverage comment."
+            exit 0
           fi
-        displayName: Load comment script from the target branch
+          git cat-file blob "$ref" > "$script.tmp"
+          mv "$script.tmp" "$script"
+        displayName: Load trusted coverage comment script
+        env:
+          PR_NUMBER: $(System.PullRequest.PullRequestNumber)
         continueOnError: true
 
       - task: UsePythonVersion@0
