@@ -287,6 +287,40 @@ class TestMssqlPythonConnection(SimpleTestCase):
                     self.wrapper.get_new_connection(self.params)
                 self.assertEqual(connect.call_count, 2)
 
+    def test_mssql_python_transient_native_error_is_retried(self):
+        # mssql-python messages carry no error number; the transient
+        # number is only in the exception's native_error attribute.
+        error = RuntimeError(
+            "Driver Error: Invalid authorization specification; "
+            "DDBC Error: [Microsoft][SQL Server]Database unavailable."
+        )
+        error.native_error = 40613
+        expected = mock.Mock()
+        self.driver.connect.side_effect = [error, expected]
+
+        connection = self.wrapper.get_new_connection(self.params)
+
+        self.assertIs(connection, expected)
+        self.assertEqual(self.driver.connect.call_count, 2)
+        self.sleep.assert_called_once_with(0)
+
+    def test_mssql_python_login_failed_native_error_is_not_retried(self):
+        # 18456 is the generic login-failed error mssql-python reports
+        # (e.g. after 4060 for a missing database); it is not transient.
+        error = RuntimeError(
+            "Driver Error: Invalid authorization specification; "
+            "DDBC Error: [Microsoft][SQL Server]Login failed for user 'sa'."
+        )
+        error.native_error = 18456
+        self.driver.connect.side_effect = error
+
+        with self.assertRaises(RuntimeError) as raised:
+            self.wrapper.get_new_connection(self.params)
+
+        self.assertIs(raised.exception, error)
+        self.driver.connect.assert_called_once()
+        self.sleep.assert_not_called()
+
     def test_single_argument_error_is_preserved(self):
         self.params["OPTIONS"]["python_driver"] = "pyodbc"
         error = ValueError("invalid connection option")

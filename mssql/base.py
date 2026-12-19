@@ -667,9 +667,15 @@ class DatabaseWrapper(BaseDatabaseWrapper):
                     )
                     continue
 
+                # pyodbc embeds the error number in the message text;
+                # mssql-python does not, and exposes it only as the
+                # exception's native_error attribute.
                 error_haystack = str(e)
-                if retry_count >= retries or not any(
-                        number in error_haystack for number in self._transient_error_numbers):
+                native_error = getattr(e, 'native_error', None)
+                if retry_count >= retries or not (
+                        str(native_error) in self._transient_error_numbers or
+                        any(number in error_haystack
+                            for number in self._transient_error_numbers)):
                     raise
                 time.sleep(backoff_time)
                 retry_count += 1
