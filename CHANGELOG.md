@@ -4,6 +4,11 @@ All notable user-facing changes to mssql-django are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- Dropped support for CPython 3.10; CPython 3.11 is now the minimum
+  supported version.
+
 ### Fixed
 
 - Preserved structured `Meta.indexes` and conditional/covering
