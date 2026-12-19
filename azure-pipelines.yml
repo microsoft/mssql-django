@@ -56,10 +56,6 @@ parameters:
       Python3.11 - Django 5.2:
         python.version: '3.11'
         tox.env: 'py311-django52'
-      Python3.10 - Django 5.2:
-        python.version: '3.10'
-        tox.env: 'py310-django52'
-
 jobs:
   - job: Windows_Core
     displayName: Windows (supported Django)

@@ -13,7 +13,6 @@ CLASSIFIERS = [
     'Programming Language :: Python',
     'Programming Language :: Python :: 3',
     'Programming Language :: Python :: Implementation :: CPython',
-    'Programming Language :: Python :: 3.10',
     'Programming Language :: Python :: 3.11',
     'Programming Language :: Python :: 3.12',
     'Programming Language :: Python :: 3.13',
@@ -41,7 +40,7 @@ setup(
     },
     license='BSD',
     packages=find_packages(exclude=['testapp', 'testapp.*']),
-    python_requires='>=3.10',
+    python_requires='>=3.11',
     install_requires=[
         'django>=5.2,<6.2',
         'mssql-python>=1.15.0',

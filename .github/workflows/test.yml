@@ -61,7 +61,7 @@ jobs:
       matrix:
         driver: [pyodbc, mssql_python]
         stack:
-          - { python: "3.10", django: "5.2", django-spec: "django>=5.2,<5.3" }
+          - { python: "3.11", django: "5.2", django-spec: "django>=5.2,<5.3" }
           - { python: "3.13", django: "5.2", django-spec: "django>=5.2,<5.3" }
           - { python: "3.12", django: "6.0", django-spec: "django>=6.0,<6.1" }
           - { python: "3.14", django: "6.0", django-spec: "django>=6.0,<6.1" }
